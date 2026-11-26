@@ -8,7 +8,7 @@ import re
 import sys
 from collections.abc import Iterable
 from itertools import zip_longest
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from packaging.version import Version
 
@@ -16,6 +16,9 @@ import pip_audit._fix as fix
 import pip_audit._service as service
 
 from .interface import VulnerabilityFormat, pypi_url, vuln_id_url
+
+if TYPE_CHECKING:
+    from pip_audit._plan.planner import PlanResult
 
 _OSC8_RE = re.compile(r"\033]8;;[^\033]*\033\\")
 
@@ -77,12 +80,15 @@ class ColumnsFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        plan: PlanResult | None = None,
     ) -> str:
         """
         Returns a column formatted string for a given mapping of dependencies to vulnerability
         results.
 
-        See `VulnerabilityFormat.format`.
+        See `VulnerabilityFormat.format`. The joint planning state (when
+        present) is summarized by the CLI before the formatted table; the
+        table itself is unchanged.
         """
         vuln_data: list[list[Any]] = []
         header = ["Name", "Version", "ID", "Fix Versions"]

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import enum
 import logging
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from cyclonedx import output
 from cyclonedx.model.bom import Bom
@@ -17,6 +17,9 @@ import pip_audit._fix as fix
 import pip_audit._service as service
 
 from .interface import VulnerabilityFormat
+
+if TYPE_CHECKING:
+    from pip_audit._plan.planner import PlanResult
 
 logger = logging.getLogger(__name__)
 
@@ -86,12 +89,15 @@ class CycloneDxFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        plan: PlanResult | None = None,
     ) -> str:
         """
         Returns a CycloneDX formatted string for a given mapping of dependencies to vulnerability
         results.
 
-        See `VulnerabilityFormat.format`.
+        See `VulnerabilityFormat.format`. CycloneDX has no representation for
+        the joint planning state, which is surfaced through the JSON format
+        and the CLI's planning summary instead.
         """
         if fixes:
             logger.warning("--fix output is unsupported by CycloneDX formats")

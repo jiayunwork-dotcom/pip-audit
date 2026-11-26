@@ -8,6 +8,17 @@ All versions prior to 0.0.9 are untracked.
 
 ## [Unreleased]
 
+### Added
+
+* Offline joint fix planning via `--plan-catalog`: a local JSON version
+  catalog (with per-version `Requires-Dist`, vulnerability records and an
+  explicit `queried`/`unknown` query status) is searched with
+  branch-and-bound for a dependency-compatible, change-minimal safe
+  combination. Results distinguish proven optimal, proven infeasible and
+  inconclusive (budget exhausted or missing query data) states; the
+  expansion budget and search statistics are publicly reported, and the
+  JSON report gains a `plan` block.
+
 ### Fixed
 
 * Editable requirements skipped with `--skip-editable` no longer require a hash

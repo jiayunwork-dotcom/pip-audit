@@ -5,7 +5,7 @@ Functionality for formatting vulnerability results as a Markdown table.
 from __future__ import annotations
 
 from textwrap import dedent
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from packaging.version import Version
 
@@ -13,6 +13,9 @@ import pip_audit._fix as fix
 import pip_audit._service as service
 
 from .interface import VulnerabilityFormat, pypi_url, vuln_id_url
+
+if TYPE_CHECKING:
+    from pip_audit._plan.planner import PlanResult
 
 
 def _md_link(text: str, url: str) -> str:
@@ -50,10 +53,15 @@ class MarkdownFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        plan: PlanResult | None = None,
     ) -> str:
         """
         Returns a Markdown formatted string representing a set of vulnerability results and applied
         fixes.
+
+        The joint planning state is surfaced through the JSON format and the
+        CLI's planning summary; this table format intentionally keeps its
+        existing shape and ignores `plan`.
         """
         output = self._format_vuln_results(result, fixes)
         skipped_deps_output = self._format_skipped_deps(result)

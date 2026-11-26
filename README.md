@@ -50,6 +50,10 @@ with support from Google, and is currently maintained under the
   [SBOMs](https://en.wikipedia.org/wiki/Software_bill_of_materials) in
   [CycloneDX](https://cyclonedx.org/) XML or JSON
 * Support for automatically fixing vulnerable dependencies (`--fix`)
+* Offline **joint fix planning** from a local JSON version catalog
+  (`--plan-catalog`): finds dependency-compatible, change-minimal safe
+  version combinations with proven optimal/infeasible/inconclusive
+  statuses; see [docs/joint-planning/README.md](docs/joint-planning/README.md)
 * Human and machine-readable output formats (columnar, Markdown, JSON)
 * Seamlessly reuses your existing local `pip` caches
 
@@ -266,6 +270,40 @@ an audit (or fix) step is actually performed.
 * In fix mode, `pip-audit --fix --dry-run` performs the auditing step and prints
   out the fix behavior (i.e., which dependencies would be upgraded or skipped)
   that *would have been performed*.
+
+### Offline joint fix planning
+
+The normal `--fix` advice is computed per package and can therefore propose
+versions that are mutually incompatible. Joint planning instead searches a
+**local JSON version catalog** for one combination that is jointly safe and
+dependency-compatible, changing the fewest packages possible:
+
+```console
+$ pip-audit -r requirements.txt --no-deps --disable-pip \
+    --plan-catalog catalog.json \
+    --plan-marker-env python_version=3.11 \
+    --plan-expansion-budget 1000 \
+    --fix --format json
+```
+
+`--plan-catalog` makes the whole run local (the catalog also serves the
+vulnerability queries). Marker activation is decided solely from the
+explicit `--plan-marker-env` / `--plan-marker-env-file` inputs, extras are
+never activated, and dependencies on packages outside the manifest are
+treated as unsatisfied. The JSON report carries a `plan` block with one of
+three statuses:
+
+* `optimal` — a safe compatible combination was found and proven
+  change-minimal;
+* `infeasible` — no safe compatible combination exists in the fully queried
+  catalog;
+* `inconclusive` — the expansion budget was exhausted or some catalog
+  versions lack query data (`query_status: "unknown"`); any attached
+  combination is a candidate, never auto-applied by `--fix`.
+
+See [docs/joint-planning/README.md](docs/joint-planning/README.md) for the
+catalog schema, search/optimality discussion and a socket-disabled offline
+demo.
 
 ## Examples
 

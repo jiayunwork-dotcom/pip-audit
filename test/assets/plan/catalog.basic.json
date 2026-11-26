@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-11-26T00:00:00Z",
+  "packages": {
+    "alpha": {
+      "versions": {
+        "1.0.0": {
+          "query_status": "queried",
+          "requires_dist": ["beta >=2.0; python_version >= '3.8'"],
+          "vulnerabilities": [
+            {"id": "VULN-A1", "aliases": ["CVE-A-1", "GHSA-aaaa-1111-aaaa"], "description": "vulnerable alpha"}
+          ]
+        },
+        "1.1.0": {
+          "query_status": "queried",
+          "requires_dist": ["beta >=2.1; python_version >= '3.8'"],
+          "vulnerabilities": []
+        },
+        "1.2.0": {
+          "query_status": "unknown",
+          "requires_dist": ["beta >=2.1"],
+          "vulnerabilities": []
+        }
+      }
+    },
+    "beta": {
+      "versions": {
+        "2.0.0": {
+          "query_status": "queried",
+          "requires_dist": [],
+          "vulnerabilities": [
+            {"id": "VULN-B1", "aliases": ["CVE-B-1"], "description": "vulnerable beta"}
+          ]
+        },
+        "2.1.0": {
+          "query_status": "queried",
+          "requires_dist": [],
+          "vulnerabilities": []
+        },
+        "2.2.0": {
+          "query_status": "queried",
+          "requires_dist": ["gamma >=1.0"],
+          "vulnerabilities": []
+        }
+      }
+    }
+  }
+}

@@ -157,7 +157,7 @@ def test_print_format(monkeypatch, vuln_count, pkg_count, skip_count, print_form
     monkeypatch.setattr(pip_audit._cli, "PipSource", lambda *a, **kw: dummysource)
 
     dummyformat = pretend.stub(
-        format=pretend.call_recorder(lambda _result, _fixes: None),
+        format=pretend.call_recorder(lambda _result, _fixes, _plan=None: None),
         is_manifest=False,
     )
     monkeypatch.setattr(pip_audit._cli, "ColumnsFormat", lambda *a, **kw: dummyformat)

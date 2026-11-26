@@ -24,13 +24,27 @@ from pip_audit._dependency_source import (
     RequirementSource,
 )
 from pip_audit._dependency_source.pylock import PyLockSource
-from pip_audit._fix import ResolvedFixVersion, SkippedFixVersion, resolve_fix_versions
+from pip_audit._fix import FixVersion, ResolvedFixVersion, SkippedFixVersion, resolve_fix_versions
 from pip_audit._format import (
     ColumnsFormat,
     CycloneDxFormat,
     JsonFormat,
     MarkdownFormat,
     VulnerabilityFormat,
+)
+from pip_audit._plan import (
+    CatalogError,
+    LocalCatalogService,
+    MarkerEnvironmentError,
+    PlanResult,
+    PlanStatus,
+    VersionCatalog,
+    build_manifest,
+    joint_fix_plan,
+    load_catalog,
+    parse_marker_env,
+    plan_is_applicable,
+    plan_to_fix_versions,
 )
 from pip_audit._service import EcosystemsService, OsvService, PyPIService
 from pip_audit._service.interface import ConnectionError as VulnServiceConnectionError
@@ -190,6 +204,52 @@ def _fatal(msg: str) -> NoReturn:  # pragma: no cover
     # ensuring that the fatal message is formatted on its own line.
     logger.error(msg)
     sys.exit(1)
+
+
+def load_catalog_cli(path: Path) -> VersionCatalog:  # pragma: no cover - thin wrapper
+    """
+    Load a local planning catalog, translating I/O failures into fatal CLI
+    errors.
+    """
+    try:
+        return load_catalog(path)
+    except CatalogError as e:
+        _fatal(str(e))
+
+
+def _print_plan_summary(plan: PlanResult, state: AuditState) -> None:
+    """
+    Emit a human-readable summary of the joint planning state on stderr.
+
+    The three possible statuses are kept distinct on purpose: proven
+    optimal, proven infeasible and inconclusive (budget exhausted or missing
+    query data) are never collapsed into one another.
+    """
+    stats = plan.stats
+    budget = "unlimited" if stats.expansion_budget is None else str(stats.expansion_budget)
+    state.update_state(
+        f"Joint planning: {stats.expansions} expansions (budget {budget}), "
+        f"{stats.pruned_constraint} constraint prunes, {stats.pruned_bound} bound prunes"
+    )
+    if plan.status is PlanStatus.Optimal:
+        print(
+            f"Joint plan: optimal safe combination found, changing "
+            f"{plan.changed_packages} package(s)",
+            file=sys.stderr,
+        )
+        for name, (old, new) in sorted(plan.changes.items()):
+            print(f"  {name}: {old} -> {new}", file=sys.stderr)
+    elif plan.status is PlanStatus.Infeasible:
+        print(f"Joint plan: no safe combination exists ({plan.reason})", file=sys.stderr)
+    else:
+        print(
+            f"Joint plan: inconclusive ({plan.reason}); any listed combination is a candidate, "
+            "not a certified optimum",
+            file=sys.stderr,
+        )
+        if plan.assignment is not None:
+            for name, (old, new) in sorted(plan.changes.items()):
+                print(f"  candidate {name}: {old} -> {new}", file=sys.stderr)
 
 
 def _parser() -> argparse.ArgumentParser:  # pragma: no cover
@@ -391,6 +451,42 @@ def _parser() -> argparse.ArgumentParser:  # pragma: no cover
         "this can only be used with hashed requirements files or if the `--no-deps` flag has been "
         "provided",
     )
+    parser.add_argument(
+        "--plan-catalog",
+        type=Path,
+        metavar="CATALOG",
+        default=None,
+        help="enable offline joint fix planning using the given local JSON version catalog; "
+        "the catalog also replaces the online vulnerability service, so auditing stays fully "
+        "local",
+    )
+    parser.add_argument(
+        "--plan-marker-env",
+        type=str,
+        metavar="KEY=VALUE",
+        action="append",
+        dest="plan_marker_env",
+        default=[],
+        help="set one PEP 508 marker environment variable for dependency activation during joint "
+        "planning; may be given multiple times. No platform values are inferred, and extras are "
+        "never activated",
+    )
+    parser.add_argument(
+        "--plan-marker-env-file",
+        type=Path,
+        metavar="FILE",
+        default=None,
+        help="load the joint-planning marker environment from a JSON file containing a flat "
+        "string-to-string object; --plan-marker-env entries take precedence",
+    )
+    parser.add_argument(
+        "--plan-expansion-budget",
+        type=int,
+        metavar="N",
+        default=None,
+        help="cap the number of version-binding expansions during joint planning; when the cap is "
+        "reached the result is reported as inconclusive rather than optimal",
+    )
     return parser
 
 
@@ -446,7 +542,16 @@ def audit() -> None:  # pragma: no cover
     args = _parse_args(parser)
 
     service: VulnerabilityService
-    if args.vulnerability_service is VulnerabilityServiceChoice.Osv:
+    if args.plan_catalog is not None:
+        # Joint planning is fully local: the catalog both drives the audit
+        # and provides the candidate versions for planning. No network
+        # service is constructed.
+        try:
+            catalog = load_catalog_cli(args.plan_catalog)
+        except CatalogError as e:
+            _fatal(str(e))
+        service = LocalCatalogService(catalog)
+    elif args.vulnerability_service is VulnerabilityServiceChoice.Osv:
         service = OsvService(cache_dir=args.cache_dir, timeout=args.timeout, osv_url=args.osv_url)
     elif args.vulnerability_service is VulnerabilityServiceChoice.Pypi:
         service = PyPIService(cache_dir=args.cache_dir, timeout=args.timeout)
@@ -582,36 +687,83 @@ def audit() -> None:  # pragma: no cover
                 "Try another service with `-s SERVICE`"
             )
 
+        # Joint planning, when enabled, constrains both the audit-backed fix
+        # suggestions and the JSON report. When disabled, the original
+        # per-package `resolve_fix_versions` flow is preserved.
+        plan = None
+        plan_applied = False
+        if args.plan_catalog is not None:
+            if args.plan_expansion_budget is not None and args.plan_expansion_budget < 0:
+                _fatal("--plan-expansion-budget must be non-negative")
+            try:
+                marker_env = parse_marker_env(
+                    args.plan_marker_env, args.plan_marker_env_file
+                )
+            except MarkerEnvironmentError as e:
+                _fatal(str(e))
+            manifest = build_manifest(result.keys())
+            plan = joint_fix_plan(
+                catalog,
+                marker_env,
+                manifest,
+                ignored_vulns=vulns_to_ignore,
+                expansion_budget=args.plan_expansion_budget,
+            )
+            _print_plan_summary(plan, state)
         # If the `--fix` flag has been applied, find a set of suitable fix versions and upgrade the
         # dependencies at the source
-        fixes = []
+        fixes: list[FixVersion] = []
         fixed_pkg_count = 0
         fixed_vuln_count = 0
         if args.fix:
-            for fix in resolve_fix_versions(service, result, state):
-                if args.dry_run:
-                    if fix.is_skipped():
-                        fix = cast(SkippedFixVersion, fix)
-                        logger.info(
-                            f"Dry run: would have skipped {fix.dep.name} "
-                            f"upgrade because {fix.skip_reason}"
-                        )
-                    else:
-                        fix = cast(ResolvedFixVersion, fix)
-                        logger.info(f"Dry run: would have upgraded {fix.dep.name} to {fix.version}")
-                    continue
-
-                if not fix.is_skipped():
-                    fix = cast(ResolvedFixVersion, fix)
+            if plan is not None:
+                # Suggestions come from the single joint plan. Only proven
+                # optimal plans are applied; inconclusive candidates are
+                # reported but never written out as fixes.
+                plan_fixes = plan_to_fix_versions(plan, manifest)
+                plan_applied = plan_is_applicable(plan)
+                for fix_version in plan_fixes:
+                    if args.dry_run or not plan_applied:
+                        if args.dry_run:
+                            logger.info(
+                                f"Dry run: would have upgraded {fix_version.dep.name} to "
+                                f"{fix_version.version}"
+                            )
+                        continue
                     try:
-                        source.fix(fix)
+                        source.fix(fix_version)
                         fixed_pkg_count += 1
-                        fixed_vuln_count += len(result[fix.dep])
+                        fixed_vuln_count += len(result[fix_version.dep])
                     except DependencySourceError as dse:
                         skip_reason = str(dse)
                         logger.debug(skip_reason)
-                        fix = SkippedFixVersion(fix.dep, skip_reason)
-                fixes.append(fix)
+                        fix_version = SkippedFixVersion(fix_version.dep, skip_reason)
+                    fixes.append(fix_version)
+            else:
+                for fix in resolve_fix_versions(service, result, state):
+                    if args.dry_run:
+                        if fix.is_skipped():
+                            fix = cast(SkippedFixVersion, fix)
+                            logger.info(
+                                f"Dry run: would have skipped {fix.dep.name} "
+                                f"upgrade because {fix.skip_reason}"
+                            )
+                        else:
+                            fix = cast(ResolvedFixVersion, fix)
+                            logger.info(f"Dry run: would have upgraded {fix.dep.name} to {fix.version}")
+                        continue
+
+                    if not fix.is_skipped():
+                        fix = cast(ResolvedFixVersion, fix)
+                        try:
+                            source.fix(fix)
+                            fixed_pkg_count += 1
+                            fixed_vuln_count += len(result[fix.dep])
+                        except DependencySourceError as dse:
+                            skip_reason = str(dse)
+                            logger.debug(skip_reason)
+                            fix = SkippedFixVersion(fix.dep, skip_reason)
+                    fixes.append(fix)
 
     if vuln_count > 0:
         if vuln_ignore_count:
@@ -624,7 +776,7 @@ def audit() -> None:  # pragma: no cover
             f"{'vulnerability' if vuln_count == 1 else 'vulnerabilities'}"
             f"{ignored} in {pkg_count} {'package' if pkg_count == 1 else 'packages'}"
         )
-        if args.fix:
+        if args.fix and plan is None:
             summary_msg += (
                 f" and fixed {fixed_vuln_count} "
                 f"{'vulnerability' if fixed_vuln_count == 1 else 'vulnerabilities'} "
@@ -633,8 +785,13 @@ def audit() -> None:  # pragma: no cover
             )
         print(summary_msg, file=sys.stderr)
         with _output_io(args.output) as io:
-            print(formatter.format(result, fixes), file=io)
-        if pkg_count != fixed_pkg_count:
+            print(formatter.format(result, fixes, plan), file=io)
+        if plan is not None:
+            # With joint planning, exit non-zero unless a proven-optimal plan
+            # was (or, in dry-run mode, would have been) applied.
+            if not plan_is_applicable(plan):
+                sys.exit(1)
+        elif pkg_count != fixed_pkg_count:
             sys.exit(1)
     else:
         summary_msg = "No known vulnerabilities found"
@@ -647,6 +804,8 @@ def audit() -> None:  # pragma: no cover
         )
         # If our output format is a "manifest" format we always emit it,
         # even if nothing other than a dependency summary is present.
-        if skip_count > 0 or formatter.is_manifest:
+        if skip_count > 0 or plan is not None or formatter.is_manifest:
             with _output_io(args.output) as io:
-                print(formatter.format(result, fixes), file=io)
+                print(formatter.format(result, fixes, plan), file=io)
+        if plan is not None and not plan_is_applicable(plan):
+            sys.exit(1)

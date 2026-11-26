@@ -5,9 +5,13 @@ Interfaces for formatting vulnerability results into a string representation.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 import pip_audit._fix as fix
 import pip_audit._service as service
+
+if TYPE_CHECKING:
+    from pip_audit._plan.planner import PlanResult
 
 
 def vuln_id_url(vuln_id: str) -> str:
@@ -43,8 +47,12 @@ class VulnerabilityFormat(ABC):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        plan: PlanResult | None = None,
     ) -> str:  # pragma: no cover
         """
         Convert a mapping of dependencies to vulnerabilities into a string.
+
+        `plan` carries the offline joint-fix planning state when joint
+        planning is enabled; it is `None` in the default per-package flow.
         """
         raise NotImplementedError

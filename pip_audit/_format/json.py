@@ -5,12 +5,15 @@ Functionality for formatting vulnerability results as an array of JSON objects.
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pip_audit._fix as fix
 import pip_audit._service as service
 
 from .interface import VulnerabilityFormat
+
+if TYPE_CHECKING:
+    from pip_audit._plan.planner import PlanResult
 
 
 class JsonFormat(VulnerabilityFormat):
@@ -43,6 +46,7 @@ class JsonFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        plan: PlanResult | None = None,
     ) -> str:
         """
         Returns a JSON formatted string for a given mapping of dependencies to vulnerability
@@ -50,11 +54,49 @@ class JsonFormat(VulnerabilityFormat):
 
         See `VulnerabilityFormat.format`.
         """
-        output_json = {
+        output_json: dict[str, Any] = {
             "dependencies": [self._format_dep(dep, vulns) for dep, vulns in result.items()],
             "fixes": [self._format_fix(f) for f in fixes],
         }
+        if plan is not None:
+            output_json["plan"] = self._format_plan(plan)
         return json.dumps(output_json)
+
+    def _format_plan(self, plan: PlanResult) -> dict[str, Any]:
+        """
+        Serialize the joint planning state, including the three-way status
+        distinction (optimal / infeasible / inconclusive) and the public
+        search statistics.
+        """
+        assignment = None
+        if plan.assignment is not None:
+            assignment = [
+                {
+                    "name": name,
+                    "original_version": str(plan.originals[name]),
+                    "planned_version": str(version),
+                    "changed": plan.originals[name] != version,
+                }
+                for name, version in sorted(plan.assignment.items())
+            ]
+        return {
+            "status": plan.status.value,
+            "reason": plan.reason,
+            "assignment": assignment,
+            "changed_packages": plan.changed_packages,
+            "stats": {
+                "expansions": plan.stats.expansions,
+                "expansion_budget": plan.stats.expansion_budget,
+                "pruned_constraint": plan.stats.pruned_constraint,
+                "pruned_bound": plan.stats.pruned_bound,
+                "safe_candidates": plan.stats.safe_candidates,
+                "excluded_unknown": plan.stats.excluded_unknown,
+                "excluded_vulnerable": plan.stats.excluded_vulnerable,
+                "missing_manifest_versions": plan.stats.missing_manifest_versions,
+                "budget_exhausted": plan.stats.budget_exhausted,
+                "incomplete_data": plan.stats.incomplete_data,
+            },
+        }
 
     def _format_dep(
         self, dep: service.Dependency, vulns: list[service.VulnerabilityResult]
