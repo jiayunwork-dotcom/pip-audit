@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pretend  # type: ignore
@@ -232,3 +233,293 @@ def test_environment_variable(monkeypatch):
     assert args.output == Path("/tmp/fake")
     assert not args.progress_spinner
     assert args.vulnerability_service == VulnerabilityServiceChoice.Osv
+
+
+# ---------------------------------------------------------------------------
+# Scoped, time-limited vulnerability policy
+# ---------------------------------------------------------------------------
+
+AUDIT_TIME = "2026-11-28T00:00:00Z"
+
+
+def _policy_document(entries):
+    return {"schema_version": 1, "entries": entries}
+
+
+def _entry(id_="e1", package="foo", versions=">=0", vulns=("V",), decision="exempt"):
+    return {
+        "id": id_,
+        "package": package,
+        "versions": versions,
+        "vulnerabilities": list(vulns),
+        "decision": decision,
+        "reason": "risk accepted",
+        "expires": "2030-01-01T00:00:00Z",
+    }
+
+
+def _policy_vuln(id_, aliases=()):
+    return pretend.stub(
+        id=id_,
+        aliases=set(aliases),
+        description="",
+        fix_versions=[],
+        records=None,
+        policy=None,
+        has_any_id=lambda ignored, id_=id_: id_ in ignored,
+    )
+
+
+def _policy_audit_result():
+    from pip_audit._service.interface import (
+        PolicyMatch,
+        VulnerabilityDisposition,
+    )
+
+    def vuln(id_, aliases, disposition, policy_id):
+        return pretend.stub(
+            id=id_,
+            aliases=set(aliases),
+            description="",
+            fix_versions=[],
+            records=None,
+            policy=PolicyMatch(group=id_, disposition=disposition, policy_id=policy_id),
+            has_any_id=lambda ignored: False,
+        )
+
+    dep = pretend.stub(
+        is_skipped=lambda: False,
+        name="foo",
+        canonical_name="foo",
+        version=1,
+    )
+    return [
+        (
+            dep,
+            [
+                vuln("V", (), VulnerabilityDisposition.Exempt, "e1"),
+                vuln("W", (), VulnerabilityDisposition.Unmatched, None),
+            ],
+        )
+    ]
+
+
+def _run_policy_cli(monkeypatch, tmp_path, policy_doc, extra_args=None):
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(policy_doc))
+    dummysource = pretend.stub(fix=lambda a: None)
+    monkeypatch.setattr(pip_audit._cli, "PipSource", lambda *a, **kw: dummysource)
+    auditor = pretend.stub(audit=lambda a: _policy_audit_result())
+    monkeypatch.setattr(pip_audit._cli, "Auditor", lambda *a, **kw: auditor)
+    monkeypatch.setattr(pip_audit._cli, "resolve_fix_versions", lambda *a, **kw: [])
+
+    args = [
+        "--audit-policy",
+        str(policy_path),
+        "--audit-time",
+        AUDIT_TIME,
+        "--format",
+        "json",
+        "--progress-spinner",
+        "off",
+        "-o",
+        "stdout",
+    ] + list(extra_args or [])
+    parser = pip_audit._cli._parser()
+    monkeypatch.setattr(pip_audit._cli, "_parse_args", lambda *a: parser.parse_args(args))
+    code = 0
+    try:
+        pip_audit._cli.audit()
+    except SystemExit as e:
+        code = e.code
+    return code
+
+
+def test_cli_policy_exempted_counts_and_exit(capsys, monkeypatch, tmp_path):
+    code = _run_policy_cli(monkeypatch, tmp_path, _policy_document([_entry()]))
+    captured = capsys.readouterr()
+    assert code == 1  # W is still unexempted
+    assert "Found 1 known vulnerability" in captured.err
+    assert "exempted 1" in captured.err
+    report = json.loads(captured.out.strip().splitlines()[-1])
+    assert report["policy"]["exempted"] == 1
+    assert report["policy"]["unexempted"] == 1
+
+
+def test_cli_policy_all_exempted_exits_zero(capsys, monkeypatch, tmp_path):
+    from pip_audit._service.interface import PolicyMatch, VulnerabilityDisposition
+
+    def _only_exempted_audit():
+        from packaging.version import Version
+
+        from pip_audit._service.interface import ResolvedDependency
+
+        dep = ResolvedDependency("foo", Version("1.0"))
+        return [
+            (
+                dep,
+                [
+                    pretend.stub(
+                        id="V",
+                        aliases=set(),
+                        description="",
+                        fix_versions=[],
+                        records=None,
+                        policy=PolicyMatch(
+                            group="V",
+                            disposition=VulnerabilityDisposition.Exempt,
+                            policy_id="e1",
+                        ),
+                        has_any_id=lambda ignored: False,
+                    )
+                ],
+            )
+        ]
+
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(_policy_document([_entry()])))
+    dummysource = pretend.stub(fix=lambda a: None)
+    monkeypatch.setattr(pip_audit._cli, "PipSource", lambda *a, **kw: dummysource)
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "Auditor",
+        lambda *a, **kw: pretend.stub(audit=lambda a: _only_exempted_audit()),
+    )
+    monkeypatch.setattr(pip_audit._cli, "resolve_fix_versions", lambda *a, **kw: [])
+
+    parser = pip_audit._cli._parser()
+    args = [
+        "--audit-policy",
+        str(policy_path),
+        "--audit-time",
+        AUDIT_TIME,
+        "--format",
+        "json",
+        "--progress-spinner",
+        "off",
+        "-o",
+        "stdout",
+    ]
+    monkeypatch.setattr(pip_audit._cli, "_parse_args", lambda *a: parser.parse_args(args))
+    code = 0
+    try:
+        pip_audit._cli.audit()
+    except SystemExit as e:
+        code = e.code
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "No known vulnerabilities found, 1 exempted" in captured.err
+    report = json.loads(captured.out.strip().splitlines()[-1])
+    # The waived group is still reported, not erased.
+    assert report["dependencies"][0]["vulns"][0]["disposition"] == "exempt"
+    assert report["policy"]["unexempted"] == 0
+
+
+@pytest.mark.parametrize(
+    "document, message",
+    [
+        ({"entries": [_entry(), _entry()]}, "duplicate policy entry id"),
+        ({"entries": [_entry(versions="!!bad")]}, "invalid version range"),
+        ({"entries": [{"id": "x"}]}, "'package'"),
+    ],
+)
+def test_cli_bad_policy_is_fatal_before_audit(monkeypatch, tmp_path, document, message):
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(document))
+    # If the auditor is constructed/used we have failed the "reject before
+    # executing" requirement.
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "Auditor",
+        pretend.raiser(AssertionError("auditor must not be constructed")),
+    )
+    parser = pip_audit._cli._parser()
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "_parse_args",
+        lambda *a: parser.parse_args(
+            [
+                "--audit-policy",
+                str(policy_path),
+                "--audit-time",
+                AUDIT_TIME,
+                "--progress-spinner",
+                "off",
+            ]
+        ),
+    )
+    with pytest.raises(SystemExit) as exc:
+        pip_audit._cli.audit()
+    assert exc.value.code == 1
+
+
+def test_cli_policy_requires_audit_time(monkeypatch, tmp_path):
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(_policy_document([_entry()])))
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "Auditor",
+        pretend.raiser(AssertionError("auditor must not be constructed")),
+    )
+    parser = pip_audit._cli._parser()
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "_parse_args",
+        lambda *a: parser.parse_args(
+            ["--audit-policy", str(policy_path), "--progress-spinner", "off"]
+        ),
+    )
+    with pytest.raises(SystemExit) as exc:
+        pip_audit._cli.audit()
+    assert exc.value.code == 1
+
+
+def test_cli_audit_time_without_policy_is_rejected(monkeypatch):
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "Auditor",
+        pretend.raiser(AssertionError("auditor must not be constructed")),
+    )
+    parser = pip_audit._cli._parser()
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "_parse_args",
+        lambda *a: parser.parse_args(["--audit-time", AUDIT_TIME, "--progress-spinner", "off"]),
+    )
+    with pytest.raises(SystemExit) as exc:
+        pip_audit._cli.audit()
+    assert exc.value.code == 1
+
+
+def test_cli_unparsable_audit_time_is_rejected(monkeypatch, tmp_path):
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(_policy_document([_entry()])))
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "Auditor",
+        pretend.raiser(AssertionError("auditor must not be constructed")),
+    )
+    parser = pip_audit._cli._parser()
+    monkeypatch.setattr(
+        pip_audit._cli,
+        "_parse_args",
+        lambda *a: parser.parse_args(
+            [
+                "--audit-policy",
+                str(policy_path),
+                "--audit-time",
+                "not-a-time",
+                "--progress-spinner",
+                "off",
+            ]
+        ),
+    )
+    with pytest.raises(SystemExit) as exc:
+        pip_audit._cli.audit()
+    assert exc.value.code == 1
+
+
+def test_audit_options_policy_default_is_none():
+    from pip_audit._audit import AuditOptions
+
+    assert AuditOptions().policy is None

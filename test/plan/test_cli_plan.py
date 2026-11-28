@@ -109,12 +109,17 @@ def test_cli_joint_plan_optimal_json(monkeypatch, tmp_path, catalog_path):
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env", "python_version=3.11",
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env",
+            "python_version=3.11",
             "--fix",
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -144,7 +149,8 @@ def test_cli_joint_plan_with_uncanonicalized_dep_names(monkeypatch, tmp_path, ca
         (beta, [_vuln("VULN-B")]),
     ]
     monkeypatch.setattr(
-        pip_audit._cli, "Auditor",
+        pip_audit._cli,
+        "Auditor",
         lambda *a, **kw: pretend.stub(audit=lambda source: deps),
     )
     monkeypatch.setattr(
@@ -156,12 +162,17 @@ def test_cli_joint_plan_with_uncanonicalized_dep_names(monkeypatch, tmp_path, ca
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env", "python_version=3.11",
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env",
+            "python_version=3.11",
             "--fix",
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -189,12 +200,17 @@ def test_cli_joint_plan_inconclusive_does_not_apply(monkeypatch, tmp_path, catal
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env", "python_version=3.11",
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env",
+            "python_version=3.11",
             "--fix",
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -212,12 +228,18 @@ def test_cli_budget_exhaustion_is_inconclusive(monkeypatch, tmp_path, catalog_pa
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env", "python_version=3.11",
-            "--plan-expansion-budget", "0",
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env",
+            "python_version=3.11",
+            "--plan-expansion-budget",
+            "0",
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -235,14 +257,21 @@ def test_cli_ignore_vuln_is_respected(monkeypatch, tmp_path, catalog_path):
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env", "python_version=3.11",
-            "--ignore-vuln", "VULN-A",
-            "--ignore-vuln", "VULN-B",
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env",
+            "python_version=3.11",
+            "--ignore-vuln",
+            "VULN-A",
+            "--ignore-vuln",
+            "VULN-B",
             "--fix",
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -260,9 +289,7 @@ def test_cli_bad_catalog_is_fatal(monkeypatch, tmp_path):
     monkeypatch.setattr(
         pip_audit._cli,
         "_parse_args",
-        lambda *a: parser.parse_args(
-            ["--plan-catalog", str(bad), "--progress-spinner", "off"]
-        ),
+        lambda *a: parser.parse_args(["--plan-catalog", str(bad), "--progress-spinner", "off"]),
     )
     with pytest.raises(SystemExit) as exc:
         pip_audit._cli.audit()
@@ -277,11 +304,16 @@ def test_cli_marker_env_file(monkeypatch, tmp_path, catalog_path):
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env-file", str(env_file),
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env-file",
+            str(env_file),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -296,13 +328,18 @@ def test_cli_dry_run_does_not_apply(monkeypatch, tmp_path, catalog_path):
     code = _run_cli(
         monkeypatch,
         [
-            "--plan-catalog", str(catalog_path),
-            "--plan-marker-env", "python_version=3.11",
+            "--plan-catalog",
+            str(catalog_path),
+            "--plan-marker-env",
+            "python_version=3.11",
             "--fix",
             "--dry-run",
-            "--format", "json",
-            "--progress-spinner", "off",
-            "-o", str(output),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
         ],
         output,
     )
@@ -327,3 +364,103 @@ def test_plan_result_frozen_contract():
     )
     with pytest.raises(Exception):
         result.status = PlanStatus.Infeasible  # type: ignore[misc]
+
+
+def test_cli_policy_applies_to_joint_plan(monkeypatch, tmp_path, catalog_path):
+    """A policy scoped to the manifest version lets the joint plan keep it."""
+    # alpha 1.0.0 carries VULN-A; waive it for <1.1.0. Then alpha stays put and
+    # only beta (whose VULN-B is not waived) must move to 2.1.0.
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "id": "waive-alpha",
+                        "package": "alpha",
+                        "versions": "<1.1.0",
+                        "vulnerabilities": ["VULN-A"],
+                        "decision": "exempt",
+                        "reason": "accepted",
+                        "expires": "2030-01-01T00:00:00Z",
+                    }
+                ]
+            }
+        )
+    )
+    output = tmp_path / "out.json"
+    _patched_audit(monkeypatch, {})
+    code = _run_cli(
+        monkeypatch,
+        [
+            "--plan-catalog",
+            str(catalog_path),
+            "--audit-policy",
+            str(policy_path),
+            "--audit-time",
+            "2026-11-28T00:00:00Z",
+            "--plan-marker-env",
+            "python_version=3.11",
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
+        ],
+        output,
+    )
+    assert code == 0
+    plan = json.loads(output.read_text())["plan"]
+    assert plan["status"] == "optimal"
+    assert plan["changed_packages"] == 1
+    assignment = {entry["name"]: entry["planned_version"] for entry in plan["assignment"]}
+    assert assignment == {"alpha": "1.0.0", "beta": "2.1.0"}
+
+
+def test_cli_policy_expired_entry_does_not_waive_candidate(monkeypatch, tmp_path, catalog_path):
+    # Same waiver as above, but expired at the audit instant: alpha must move
+    # too, and its 1.1.0 requires beta>=2.1.0, so both change.
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "id": "waive-alpha",
+                        "package": "alpha",
+                        "versions": "<1.1.0",
+                        "vulnerabilities": ["VULN-A"],
+                        "decision": "exempt",
+                        "reason": "accepted",
+                        "expires": "2026-01-01T00:00:00Z",
+                    }
+                ]
+            }
+        )
+    )
+    output = tmp_path / "out.json"
+    _patched_audit(monkeypatch, {})
+    code = _run_cli(
+        monkeypatch,
+        [
+            "--plan-catalog",
+            str(catalog_path),
+            "--audit-policy",
+            str(policy_path),
+            "--audit-time",
+            "2026-11-28T00:00:00Z",
+            "--plan-marker-env",
+            "python_version=3.11",
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "-o",
+            str(output),
+        ],
+        output,
+    )
+    assert code == 0
+    plan = json.loads(output.read_text())["plan"]
+    assert plan["changed_packages"] == 2

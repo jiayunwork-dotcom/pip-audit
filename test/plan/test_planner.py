@@ -106,7 +106,9 @@ def test_change_when_dependency_forces_it():
 def test_result_is_deterministic_across_runs():
     cat = catalog(
         {
-            "a": {"versions": {"1.0": queried(vulns=[vuln("V")]), "1.1": queried(), "1.2": queried()}},
+            "a": {
+                "versions": {"1.0": queried(vulns=[vuln("V")]), "1.1": queried(), "1.2": queried()}
+            },
             "b": {"versions": {"1.0": queried(), "2.0": queried()}},
         }
     )
@@ -369,7 +371,9 @@ def test_unignored_second_vulnerability_still_blocks():
 def test_expansions_never_exceed_budget():
     cat = catalog(
         {
-            "a": {"versions": {"1.0": queried(vulns=[vuln("V")]), "1.1": queried(), "1.2": queried()}},
+            "a": {
+                "versions": {"1.0": queried(vulns=[vuln("V")]), "1.1": queried(), "1.2": queried()}
+            },
             "b": {"versions": {"1.0": queried(), "2.0": queried(), "3.0": queried()}},
             "c": {"versions": {"1.0": queried(), "2.0": queried(), "3.0": queried()}},
         }
@@ -385,13 +389,13 @@ def test_expansions_never_exceed_budget():
 def test_budget_exhaustion_is_inconclusive():
     cat = catalog(
         {
-            "a": {"versions": {"1.0": queried(vulns=[vuln("V")]), "1.1": queried(), "1.2": queried()}},
+            "a": {
+                "versions": {"1.0": queried(vulns=[vuln("V")]), "1.1": queried(), "1.2": queried()}
+            },
             "b": {"versions": {"1.0": queried(), "2.0": queried(), "3.0": queried()}},
         }
     )
-    plan = JointFixPlanner(cat, PY311, expansion_budget=0).plan(
-        [dep("a", "1.0"), dep("b", "1.0")]
-    )
+    plan = JointFixPlanner(cat, PY311, expansion_budget=0).plan([dep("a", "1.0"), dep("b", "1.0")])
     assert plan.status is PlanStatus.Inconclusive
     assert plan.stats.budget_exhausted
     assert plan.assignment is None
@@ -412,14 +416,10 @@ def test_budget_cutoff_with_incumbent_is_inconclusive_not_optimal():
                     "1.3": queried(),
                 }
             },
-            "b": {
-                "versions": {"1.0": queried(), "2.0": queried(), "3.0": queried()}
-            },
+            "b": {"versions": {"1.0": queried(), "2.0": queried(), "3.0": queried()}},
         }
     )
-    plan = JointFixPlanner(cat, PY311, expansion_budget=2).plan(
-        [dep("a", "1.0"), dep("b", "1.0")]
-    )
+    plan = JointFixPlanner(cat, PY311, expansion_budget=2).plan([dep("a", "1.0"), dep("b", "1.0")])
     assert plan.stats.budget_exhausted
     assert plan.status is PlanStatus.Inconclusive
     assert plan.assignment is not None
@@ -434,9 +434,7 @@ def test_zero_change_incumbent_stays_optimal_even_when_budget_runs_out():
             "b": {"versions": {"1.0": queried(), "2.0": queried()}},
         }
     )
-    plan = JointFixPlanner(cat, PY311, expansion_budget=0).plan(
-        [dep("a", "1.0"), dep("b", "1.0")]
-    )
+    plan = JointFixPlanner(cat, PY311, expansion_budget=0).plan([dep("a", "1.0"), dep("b", "1.0")])
     assert plan.status is PlanStatus.Optimal
     assert plan.changed_packages == 0
 
@@ -484,9 +482,7 @@ def test_backtracking_restores_domains_and_finds_solution():
             "c": {"versions": {"1.0": queried(requires_dist=["b ==1.0"])}},
         }
     )
-    plan = JointFixPlanner(cat, PY311).plan(
-        [dep("a", "1.0"), dep("b", "1.0"), dep("c", "1.0")]
-    )
+    plan = JointFixPlanner(cat, PY311).plan([dep("a", "1.0"), dep("b", "1.0"), dep("c", "1.0")])
     assert plan.status is PlanStatus.Optimal
     assert plan.assignment == {
         "a": Version("1.2"),
@@ -554,9 +550,7 @@ def test_transitive_requirement_chain_is_checked():
             "c": {"versions": {"1.0": queried(), "2.0": queried()}},
         }
     )
-    plan = JointFixPlanner(cat, PY311).plan(
-        [dep("a", "1.0"), dep("b", "1.0"), dep("c", "1.0")]
-    )
+    plan = JointFixPlanner(cat, PY311).plan([dep("a", "1.0"), dep("b", "1.0"), dep("c", "1.0")])
     assert plan.status is PlanStatus.Optimal
     assert plan.assignment == {
         "a": Version("1.0"),
@@ -591,11 +585,7 @@ def test_larger_catalog_completes_within_reasonable_budget():
     # the bound keeps expansion counts well under the raw combinatorial size.
     packages = {}
     for letter in "abcdef":
-        packages[letter] = {
-            "versions": {
-                f"{n}.0": queried(requires_dist=[]) for n in range(1, 5)
-            }
-        }
+        packages[letter] = {"versions": {f"{n}.0": queried(requires_dist=[]) for n in range(1, 5)}}
     # Introduce one vulnerable pinned original to force some work.
     packages["a"]["versions"]["1.0"] = queried(vulns=[vuln("V-A")])
     cat = catalog(packages)
@@ -606,3 +596,291 @@ def test_larger_catalog_completes_within_reasonable_budget():
     assert plan.stats.expansions <= 10_000
     # 4^6 == 4096 raw combinations; pruning should keep us well under that.
     assert plan.stats.expansions < 4096
+
+
+# ---------------------------------------------------------------------------
+# Scoped, time-limited vulnerability policy
+# ---------------------------------------------------------------------------
+
+from pip_audit._policy import VulnerabilityPolicy  # noqa: E402
+from pip_audit._service.interface import (  # noqa: E402
+    VulnerabilityDisposition,
+)
+
+AUDIT_TIME = "2026-11-28T00:00:00Z"
+
+
+def policy(*entries: dict, audit_time: str = AUDIT_TIME) -> VulnerabilityPolicy:
+    return VulnerabilityPolicy.from_dict({"entries": list(entries)}, audit_time)
+
+
+def policy_entry(
+    id_: str = "p1",
+    package: str = "a",
+    versions: str = ">=0",
+    vulns=("V",),
+    decision: str = "exempt",
+    expires: str = "2030-01-01T00:00:00Z",
+):
+    return {
+        "id": id_,
+        "package": package,
+        "versions": versions,
+        "vulnerabilities": list(vulns),
+        "decision": decision,
+        "reason": "reason",
+        "expires": expires,
+    }
+
+
+def test_policy_exempts_original_version_but_not_a_vulnerable_candidate():
+    # a 1.0 carries V, exempted by policy. a 2.0 carries the *same* V but the
+    # exemption is scoped to <2.0, so the candidate must still be rejected.
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("V")]),
+                    "2.0": queried(vulns=[vuln("V")]),
+                }
+            },
+        }
+    )
+    plan = JointFixPlanner(cat, PY311, policy=policy(policy_entry(versions="<2.0"))).plan(
+        [dep("a", "1.0")]
+    )
+    # 1.0 is kept (exempt); 2.0 is blocked by its own unexempted record.
+    assert plan.status is PlanStatus.Optimal
+    assert plan.assignment == {"a": Version("1.0")}
+    assert plan.changed_packages == 0
+
+
+def test_policy_candidate_exemption_allows_upgrade():
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("V")]),
+                    "2.0": queried(vulns=[vuln("W")]),
+                }
+            },
+        }
+    )
+    # Only W is waived, and only for >=2.0: the fix target becomes usable.
+    plan = JointFixPlanner(
+        cat,
+        PY311,
+        policy=policy(policy_entry(versions=">=2.0", vulns=("W",))),
+    ).plan([dep("a", "1.0")])
+    assert plan.status is PlanStatus.Optimal
+    assert plan.assignment == {"a": Version("2.0")}
+
+
+def test_policy_retain_in_candidate_prevents_selection():
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("V")]),
+                    "1.1": queried(vulns=[vuln("KEEP")]),
+                    "1.2": queried(),
+                }
+            },
+        }
+    )
+    # V is waived on the original; KEEP is explicitly retained on 1.1. 1.0 is
+    # safe (V exempt), so zero changes wins -- but 1.1 must not be chosen as an
+    # alternative, and with 1.0 forced vulnerable, 1.2 is the only option.
+    retain_policy = policy(
+        policy_entry(id_="waive-v", versions="<1.1", vulns=("V",)),
+        policy_entry(id_="hold-k", versions=">=1.1", vulns=("KEEP",), decision="retain"),
+    )
+    plan = JointFixPlanner(cat, PY311, policy=retain_policy).plan([dep("a", "1.0")])
+    assert plan.assignment == {"a": Version("1.0")}
+    assert plan.changed_packages == 0
+
+    # Without the waiver, 1.0 is vulnerable; the planner must skip the retained
+    # 1.1 and land on 1.2.
+    only_retain = policy(
+        policy_entry(id_="hold-k", versions=">=1.1", vulns=("KEEP",), decision="retain"),
+    )
+    plan = JointFixPlanner(cat, PY311, policy=only_retain).plan([dep("a", "1.0")])
+    assert plan.assignment == {"a": Version("1.2")}
+    assert plan.stats.excluded_vulnerable == 2  # 1.0 (V) and 1.1 (KEEP)
+
+
+def test_policy_original_exempt_does_not_carry_to_other_packages():
+    cat = catalog(
+        {
+            "a": {"versions": {"1.0": queried(vulns=[vuln("V")])}},
+            "b": {"versions": {"1.0": queried(vulns=[vuln("V")]), "2.0": queried()}},
+        }
+    )
+    plan = JointFixPlanner(cat, PY311, policy=policy(policy_entry(package="a", vulns=("V",)))).plan(
+        [dep("a", "1.0"), dep("b", "1.0")]
+    )
+    assert plan.assignment == {"a": Version("1.0"), "b": Version("2.0")}
+
+
+def test_policy_expired_entry_is_ignored_by_planner():
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("V")]),
+                    "2.0": queried(),
+                }
+            },
+        }
+    )
+    expired = policy(policy_entry(expires="2026-01-01T00:00:00Z"))
+    plan = JointFixPlanner(cat, PY311, policy=expired).plan([dep("a", "1.0")])
+    assert plan.assignment == {"a": Version("2.0")}
+
+
+def test_policy_grouping_merges_chained_aliases_in_candidates():
+    # Records R1 (id X, alias Y) and R2 (id Y, alias Z) are one group; an
+    # exemption naming Z must exempt the whole group for the candidate.
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("X", "Y")]),
+                    "2.0": queried(vulns=[vuln("X", "Y"), vuln("Y", "Z")]),
+                }
+            },
+        }
+    )
+    plan = JointFixPlanner(
+        cat,
+        PY311,
+        policy=policy(policy_entry(versions=">=2.0", vulns=("Z",))),
+    ).plan([dep("a", "1.0")])
+    assert plan.assignment == {"a": Version("2.0")}
+
+    # Without the policy the candidate stays blocked.
+    plan = JointFixPlanner(cat, PY311).plan([dep("a", "1.0")])
+    assert plan.status is PlanStatus.Infeasible
+
+
+def test_policy_ignore_set_applies_to_whole_group():
+    # --ignore-vuln naming one alias removes the entire merged group, matching
+    # the auditor's post-audit filtering.
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("X", "Y"), vuln("Y", "Z")]),
+                }
+            },
+        }
+    )
+    plan = JointFixPlanner(cat, PY311, ignored_vulns={"Z"}).plan([dep("a", "1.0")])
+    assert plan.status is PlanStatus.Optimal
+    assert plan.changed_packages == 0
+
+
+def test_policy_missing_manifest_version_does_not_use_exemption():
+    # a 1.0 is absent from the catalog; the exemption must not make another
+    # package version safe just because it shares an ID.
+    cat = catalog({"a": {"versions": {"2.0": queried(vulns=[vuln("V")])}}})
+    plan = JointFixPlanner(
+        cat, PY311, policy=policy(policy_entry(package="a", versions="==1.0", vulns=("V",)))
+    ).plan([dep("a", "1.0")])
+    assert plan.assignment is None
+    assert plan.status is PlanStatus.Infeasible
+
+
+def test_planner_and_service_agree_on_grouping_for_audit_results():
+    # The boundary between planner grouping and Auditor grouping: the same
+    # chained records must yield one group on both sides.
+    from pip_audit._audit import AuditOptions, Auditor
+    from pip_audit._plan import LocalCatalogService
+    from pip_audit._policy import group_and_classify
+    from pip_audit._service.interface import VulnerabilityRecord
+
+    cat = catalog({"a": {"versions": {"1.0": queried(vulns=[vuln("X", "Y"), vuln("Z", "Y")])}}})
+    service = LocalCatalogService(cat)
+    results = dict(
+        Auditor(service, options=AuditOptions(policy=policy())).audit(_OneDep("a", "1.0"))
+    )
+    (result,) = next(iter(results.values()))
+    assert result.policy is not None
+    assert result.policy.disposition is VulnerabilityDisposition.Unmatched
+
+    entry = cat.get_version("a", Version("1.0"))
+    assert entry is not None
+    groups = group_and_classify(
+        [VulnerabilityRecord(id=v.id, aliases=v.aliases) for v in entry.vulnerabilities],
+        policy(),
+        "a",
+        Version("1.0"),
+    )
+    assert len(groups) == 1
+    assert groups[0].disposition is VulnerabilityDisposition.Unmatched
+
+
+class _OneDep:
+    def __init__(self, name: str, version: str):
+        self._dep = dep(name, version)
+
+    def collect(self):
+        yield self._dep
+
+    def fix(self, _):
+        raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# Library entry point: joint_fix_plan with policy and audit time
+# ---------------------------------------------------------------------------
+
+
+def test_joint_fix_plan_accepts_policy_file_and_audit_time(tmp_path):
+    from pip_audit._plan.joint import joint_fix_plan
+
+    cat = catalog(
+        {
+            "a": {
+                "versions": {
+                    "1.0": queried(vulns=[vuln("V")]),
+                    "2.0": queried(vulns=[vuln("W")]),
+                }
+            },
+        }
+    )
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(
+        __import__("json").dumps({"entries": [policy_entry(versions="<2.0", vulns=("V",))]})
+    )
+    plan = joint_fix_plan(cat, PY311, [dep("a", "1.0")], policy=policy_path, audit_time=AUDIT_TIME)
+    assert plan.assignment == {"a": Version("1.0")}
+
+    # The same path with an expired entry behaves as if no policy applied;
+    # here that leaves only the vulnerable 1.0 (2.0 carries unwaived W).
+    expired = tmp_path / "expired.json"
+    expired.write_text(
+        __import__("json").dumps(
+            {
+                "entries": [
+                    policy_entry(versions="<2.0", vulns=("V",), expires="2026-01-01T00:00:00Z")
+                ]
+            }
+        )
+    )
+    plan = joint_fix_plan(cat, PY311, [dep("a", "1.0")], policy=expired, audit_time=AUDIT_TIME)
+    assert plan.status is PlanStatus.Infeasible
+
+
+def test_joint_fix_plan_rejects_invalid_policy_before_search(tmp_path):
+    from pip_audit._plan.joint import joint_fix_plan
+    from pip_audit._policy import PolicyError
+
+    cat = catalog({"a": {"versions": {"1.0": queried()}}})
+    bad = tmp_path / "policy.json"
+    bad.write_text("{not json")
+    with pytest.raises(PolicyError, match="not valid JSON"):
+        joint_fix_plan(cat, PY311, [dep("a", "1.0")], policy=bad, audit_time=AUDIT_TIME)
+    # A policy file without an audit instant is also refused.
+    with pytest.raises(PolicyError, match="audit_time is required"):
+        joint_fix_plan(cat, PY311, [dep("a", "1.0")], policy=bad)

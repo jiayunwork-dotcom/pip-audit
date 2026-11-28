@@ -65,6 +65,7 @@ from pip_audit._service.interface import (
     Dependency,
     ResolvedDependency,
     SkippedDependency,
+    VulnerabilityRecord,
     VulnerabilityResult,
     VulnerabilityService,
 )
@@ -100,8 +101,7 @@ class QueryStatus(enum.Enum):
             return cls(raw)
         except ValueError as e:
             raise CatalogError(
-                f"invalid query_status {raw!r}: expected one of "
-                f"{', '.join(s.value for s in cls)}"
+                f"invalid query_status {raw!r}: expected one of {', '.join(s.value for s in cls)}"
             ) from e
 
 
@@ -207,9 +207,7 @@ class CatalogVersion:
         status = QueryStatus.from_str(raw.get("query_status", ""))
 
         raw_requires = raw.get("requires_dist", [])
-        if not isinstance(raw_requires, list) or not all(
-            isinstance(r, str) for r in raw_requires
-        ):
+        if not isinstance(raw_requires, list) or not all(isinstance(r, str) for r in raw_requires):
             raise CatalogError(
                 f"version {raw_version!r}: 'requires_dist' must be a list of requirement strings"
             )
@@ -217,9 +215,7 @@ class CatalogVersion:
 
         raw_vulns = raw.get("vulnerabilities", [])
         if not isinstance(raw_vulns, list):
-            raise CatalogError(
-                f"version {raw_version!r}: 'vulnerabilities' must be a list"
-            )
+            raise CatalogError(f"version {raw_version!r}: 'vulnerabilities' must be a list")
         vulnerabilities = tuple(CatalogVulnerability.from_dict(v) for v in raw_vulns)
         if status is QueryStatus.Unknown and vulnerabilities:
             raise CatalogError(
@@ -316,9 +312,7 @@ class VersionCatalog:
             seen_versions: set[Version] = set()
             for entry in versions:
                 if entry.version in seen_versions:
-                    raise CatalogError(
-                        f"package {canonical!r}: duplicate version {entry.version}"
-                    )
+                    raise CatalogError(f"package {canonical!r}: duplicate version {entry.version}")
                 seen_versions.add(entry.version)
             packages[canonical] = CatalogPackage(name=canonical, versions=versions)
 
@@ -365,9 +359,7 @@ class LocalCatalogService(VulnerabilityService):
         """The catalog backing this service."""
         return self._catalog
 
-    def query(
-        self, spec: Dependency
-    ) -> tuple[Dependency, list[VulnerabilityResult]]:
+    def query(self, spec: Dependency) -> tuple[Dependency, list[VulnerabilityResult]]:
         """
         Query vulnerability data for `spec` from the local catalog.
 
@@ -395,6 +387,13 @@ class LocalCatalogService(VulnerabilityService):
                     description=vuln.description,
                     fix_versions=[],
                     aliases=cast(Any, set(vuln.aliases)),
+                    records=(
+                        VulnerabilityRecord(
+                            id=vuln.id,
+                            aliases=vuln.aliases,
+                            description=vuln.description,
+                        ),
+                    ),
                 )
                 for vuln in entry.vulnerabilities
             )

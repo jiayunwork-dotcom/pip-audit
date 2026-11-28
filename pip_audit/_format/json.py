@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pip_audit._fix as fix
 import pip_audit._service as service
+from pip_audit._service.interface import VulnerabilityDisposition
 
 from .interface import VulnerabilityFormat
 
@@ -58,9 +59,46 @@ class JsonFormat(VulnerabilityFormat):
             "dependencies": [self._format_dep(dep, vulns) for dep, vulns in result.items()],
             "fixes": [self._format_fix(f) for f in fixes],
         }
+        policy_summary = self._policy_summary(result)
+        if policy_summary is not None:
+            output_json["policy"] = policy_summary
         if plan is not None:
             output_json["plan"] = self._format_plan(plan)
         return json.dumps(output_json)
+
+    @staticmethod
+    def _policy_summary(
+        result: dict[service.Dependency, list[service.VulnerabilityResult]],
+    ) -> dict[str, Any] | None:
+        """
+        Aggregate the policy disposition of every reported group.
+
+        Exempted groups stay in the report -- a waiver is visible as a waiver,
+        never disguised as "no vulnerability found" -- and the counts make
+        the CLI's unexempted total checkable against the JSON.
+        """
+        exempted = retained = unmatched = 0
+        seen_policy = False
+        for vulns in result.values():
+            for vuln in vulns:
+                policy = getattr(vuln, "policy", None)
+                if policy is None:
+                    continue
+                seen_policy = True
+                if policy.disposition is VulnerabilityDisposition.Exempt:
+                    exempted += 1
+                elif policy.disposition is VulnerabilityDisposition.Retain:
+                    retained += 1
+                else:
+                    unmatched += 1
+        if not seen_policy:
+            return None
+        return {
+            "exempted": exempted,
+            "retained": retained,
+            "unmatched": unmatched,
+            "unexempted": retained + unmatched,
+        }
 
     def _format_plan(self, plan: PlanResult) -> dict[str, Any]:
         """
@@ -116,7 +154,7 @@ class JsonFormat(VulnerabilityFormat):
         }
 
     def _format_vuln(self, vuln: service.VulnerabilityResult) -> dict[str, Any]:
-        vuln_json = {
+        vuln_json: dict[str, Any] = {
             "id": vuln.id,
             "fix_versions": [str(version) for version in vuln.fix_versions],
         }
@@ -124,6 +162,25 @@ class JsonFormat(VulnerabilityFormat):
             vuln_json["aliases"] = list(vuln.aliases)
         if self.output_desc:
             vuln_json["description"] = vuln.description
+        # Duck-typing tolerant: results produced by third-party services or
+        # test doubles may not carry the optional evidence/policy fields.
+        records = getattr(vuln, "records", None)
+        if records is not None:
+            # Retain every raw service record as evidence, in a stable order,
+            # regardless of the description/alias toggles applied above.
+            vuln_json["records"] = [
+                {
+                    "id": record.id,
+                    "aliases": sorted(record.aliases),
+                    "description": record.description,
+                }
+                for record in sorted(records, key=lambda record: record.id)
+            ]
+        policy = getattr(vuln, "policy", None)
+        if policy is not None:
+            vuln_json["group"] = policy.group
+            vuln_json["disposition"] = str(policy.disposition)
+            vuln_json["policy_id"] = policy.policy_id
         return vuln_json
 
     def _format_fix(self, fix_version: fix.FixVersion) -> dict[str, Any]:

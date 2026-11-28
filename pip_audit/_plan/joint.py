@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -27,6 +28,7 @@ from packaging.version import Version
 from pip_audit._fix import ResolvedFixVersion
 from pip_audit._plan.catalog import VersionCatalog, load_catalog
 from pip_audit._plan.planner import JointFixPlanner, PlanResult, PlanStatus
+from pip_audit._policy import PolicyError, VulnerabilityPolicy, load_policy
 from pip_audit._service.interface import Dependency, ResolvedDependency
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,9 @@ def parse_marker_env(
             with path.open("r", encoding="utf-8") as io:
                 raw = json.load(io)
         except OSError as e:
-            raise MarkerEnvironmentError(f"could not read marker environment file {path}: {e}") from e
+            raise MarkerEnvironmentError(
+                f"could not read marker environment file {path}: {e}"
+            ) from e
         except json.JSONDecodeError as e:
             raise MarkerEnvironmentError(
                 f"marker environment file {path} is not valid JSON: {e}"
@@ -115,6 +119,8 @@ def joint_fix_plan(
     manifest: Iterable[ResolvedDependency],
     *,
     ignored_vulns: set[str] | None = None,
+    policy: VulnerabilityPolicy | str | Path | None = None,
+    audit_time: str | datetime | None = None,
     expansion_budget: int | None = None,
 ) -> PlanResult:
     """
@@ -123,13 +129,27 @@ def joint_fix_plan(
     `catalog` may be an already-parsed `VersionCatalog` or a path to a JSON
     catalog file. Everything this function touches is local; no network
     access occurs.
+
+    `policy` may be a loaded `VulnerabilityPolicy` or a path to a policy JSON
+    file. A path requires `audit_time`; both are validated before any search
+    begins, so a malformed policy raises `PolicyError` rather than silently
+    planning without one.
     """
     if not isinstance(catalog, VersionCatalog):
         catalog = load_catalog(catalog)
+    if isinstance(policy, (str, Path)):
+        if audit_time is None:
+            raise PolicyError("audit_time is required when a policy file is supplied")
+        policy = load_policy(policy, audit_time)
+    elif policy is not None and audit_time is not None:
+        # A pre-loaded policy already carries its bound instant; comparing the
+        # two would be ambiguous, so reject the combination outright.
+        raise PolicyError("audit_time is only valid together with a policy file path")
     planner = JointFixPlanner(
         catalog,
         marker_env,
         ignored_vulns=ignored_vulns,
+        policy=policy,
         expansion_budget=expansion_budget,
     )
     return planner.plan(list(manifest))

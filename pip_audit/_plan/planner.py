@@ -82,7 +82,8 @@ from pip_audit._plan.catalog import (
     QueryStatus,
     VersionCatalog,
 )
-from pip_audit._service.interface import ResolvedDependency
+from pip_audit._policy import VulnerabilityPolicy, group_and_classify
+from pip_audit._service.interface import ResolvedDependency, VulnerabilityRecord
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,7 @@ class JointFixPlanner:
         marker_env: dict[str, str],
         *,
         ignored_vulns: set[str] | None = None,
+        policy: VulnerabilityPolicy | None = None,
         expansion_budget: int | None = None,
     ) -> None:
         """
@@ -211,7 +213,12 @@ class JointFixPlanner:
         environment cannot enable extras).
 
         `ignored_vulns` uses the same ID/alias semantics as the CLI's
-        ``--ignore-vuln`` option. `expansion_budget`, when set, limits the
+        ``--ignore-vuln`` option and is applied first. `policy`, when given,
+        is then applied per candidate version: each candidate's raw records
+        are grouped and a group blocks the candidate unless an effective
+        ``exempt`` entry accepts it. A `retain` or unmatched group blocks
+        just like it would without a policy, so waiving the manifest version
+        never waives a candidate. `expansion_budget`, when set, limits the
         number of search-node (version-binding) expansions; the actual count
         is exposed on the returned `PlanStats` and can never exceed the
         limit.
@@ -224,6 +231,7 @@ class JointFixPlanner:
         env["extra"] = ""
         self._marker_env = env
         self._ignored = set(ignored_vulns or ())
+        self._policy = policy
         self._budget = expansion_budget
 
         # Mutable counters; copied into an immutable PlanStats at the end.
@@ -324,9 +332,7 @@ class JointFixPlanner:
         if self._budget_exhausted or self._incomplete:
             reason = None
             if self._budget_exhausted:
-                reason = (
-                    f"expansion budget of {self._budget} exhausted before the search completed"
-                )
+                reason = f"expansion budget of {self._budget} exhausted before the search completed"
             return self._result(PlanStatus.Inconclusive, None, originals, reason)
         return self._result(
             PlanStatus.Infeasible,
@@ -361,7 +367,7 @@ class JointFixPlanner:
                     if entry.query_status is QueryStatus.Unknown:
                         self._incomplete = True
                     continue
-                if entry.has_unignored_vulnerability(self._ignored):
+                if self._entry_blocked(name, entry):
                     self._excluded_vulnerable += 1
                     continue
                 safe.append(entry)
@@ -375,13 +381,40 @@ class JointFixPlanner:
             return None
         return states
 
+    def _entry_blocked(self, package: str, entry: CatalogVersion) -> bool:
+        """
+        Whether a catalog version must be excluded by the safety rule.
+
+        Raw records are grouped first (the same ID/alias transitive closure
+        the auditor uses), so ignoring is applied to whole vulnerability
+        groups: an ignored ID that names any member removes the entire group,
+        mirroring the CLI's post-audit filtering exactly. Every remaining
+        group blocks the version unless an effective ``exempt`` policy entry
+        accepts it. This is evaluated per candidate version, so an exemption
+        for the manifest version has no effect on other versions of the same
+        package.
+        """
+        records = [
+            VulnerabilityRecord(id=vuln.id, aliases=vuln.aliases) for vuln in entry.vulnerabilities
+        ]
+        if not records:
+            return False
+        if self._policy is None and not self._ignored:
+            return True
+        groups = group_and_classify(records, self._policy, package, entry.version)
+        for group in groups:
+            if not self._ignored.isdisjoint(group.ids):
+                # The entire group was ignored by ID or alias.
+                continue
+            if group.is_blocking:
+                return True
+        return False
+
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
 
-    def _try_zero_change(
-        self, states: list[_PackageState]
-    ) -> dict[str, Version] | None:
+    def _try_zero_change(self, states: list[_PackageState]) -> dict[str, Version] | None:
         """
         Check whether every package can keep its manifest version.
 
@@ -424,9 +457,7 @@ class JointFixPlanner:
             if incumbent is None or changes < incumbent[0]:
                 # At a leaf every package is assigned; assert so for the
                 # type checker without changing the runtime behavior.
-                return changes, {
-                    s.name: cast(CatalogVersion, s.assignment) for s in states
-                }
+                return changes, {s.name: cast(CatalogVersion, s.assignment) for s in states}
             return incumbent
 
         # Bound: cannot improve on the incumbent.
@@ -497,9 +528,7 @@ class JointFixPlanner:
                         return False
                     continue
                 surviving = [
-                    entry
-                    for entry in state.candidates
-                    if self._entry_supported(entry, by_name)
+                    entry for entry in state.candidates if self._entry_supported(entry, by_name)
                 ]
                 if not surviving:
                     return False

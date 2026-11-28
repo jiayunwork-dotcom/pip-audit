@@ -5,6 +5,7 @@ of vulnerability information for fully resolved Python packages.
 
 from __future__ import annotations
 
+import enum
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -15,6 +16,45 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 VulnerabilityID = NewType("VulnerabilityID", str)
+
+
+@enum.unique
+class VulnerabilityDisposition(str, enum.Enum):
+    """
+    The disposition a vulnerability *group* received from a local policy.
+
+    Groups are formed per package version: raw records whose ID/alias sets
+    intersect (directly or transitively) describe one vulnerability and
+    therefore share one disposition.
+    """
+
+    Exempt = "exempt"
+    """An effective ``exempt`` policy entry accepted this group."""
+
+    Retain = "retain"
+    """An effective ``retain`` policy entry kept this group as a finding."""
+
+    Unmatched = "unmatched"
+    """No effective policy entry matched; the default, blocking behavior applies."""
+
+    def __str__(self) -> str:
+        """Return the wire value used in reports."""
+        return self.value
+
+
+@dataclass(frozen=True)
+class PolicyMatch:
+    """
+    The policy decision attached to one merged vulnerability group.
+
+    `group` is a stable label (the group's primary record ID) that does not
+    depend on record ordering. `policy_id` names the decisive policy entry,
+    or is `None` when no entry matched.
+    """
+
+    group: str
+    disposition: VulnerabilityDisposition
+    policy_id: str | None = None
 
 
 def _id_comparison_key(id: str) -> int:
@@ -80,6 +120,25 @@ class SkippedDependency(Dependency):
 
 
 @dataclass(frozen=True)
+class VulnerabilityRecord:
+    """
+    One *raw* vulnerability record as returned by a vulnerability service.
+
+    Unlike `VulnerabilityResult`, records are never merged: they preserve the
+    exact ID, alias set and description that the service supplied, which is
+    the evidence a policy decision must be traceable to. Fix versions and the
+    publication time travel with the record so grouped results can restore
+    them without re-querying.
+    """
+
+    id: str
+    aliases: frozenset[str] = frozenset()
+    description: str = ""
+    fix_versions: tuple[Version, ...] = ()
+    published: datetime | None = None
+
+
+@dataclass(frozen=True)
 class VulnerabilityResult:
     """
     Represents a "result" from a vulnerability service, indicating a vulnerability
@@ -109,6 +168,18 @@ class VulnerabilityResult:
     published: datetime | None = None
     """
     When the vulnerability was first published.
+    """
+
+    records: tuple[VulnerabilityRecord, ...] | None = None
+    """
+    The raw records that were merged into this result, when policy evaluation
+    is enabled. `None` means the raw evidence was not retained (the default,
+    policy-free behavior).
+    """
+
+    policy: PolicyMatch | None = None
+    """
+    The policy decision for this vulnerability group, when a policy is active.
     """
 
     @classmethod

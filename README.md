@@ -147,6 +147,9 @@ usage: pip-audit [-h] [-V] [-l] [-r REQUIREMENT] [--locked] [-f FORMAT]
                  [--require-hashes] [--index-url INDEX_URL]
                  [--extra-index-url URL] [--skip-editable] [--no-deps]
                  [-o FILE] [--ignore-vuln ID] [--disable-pip]
+                 [--audit-policy POLICY] [--audit-time TIMESTAMP]
+                 [--plan-catalog CATALOG] [--plan-marker-env KEY=VALUE]
+                 [--plan-marker-env-file FILE] [--plan-expansion-budget N]
                  [project_path]
 
 audit the Python environment for dependencies with known vulnerabilities
@@ -230,6 +233,36 @@ options:
   --disable-pip         don't use `pip` for dependency resolution; this can
                         only be used with hashed requirements files or if the
                         `--no-deps` flag has been provided (default: False)
+  --audit-policy POLICY
+                        apply a scoped, time-limited vulnerability policy from
+                        the given local JSON file; entries match a canonical
+                        package name, a PEP 440 version range and
+                        vulnerability IDs, and only take effect before their
+                        UTC 'expires' instant (default: None)
+  --audit-time TIMESTAMP
+                        the UTC instant used to evaluate policy expiry, as an
+                        RFC 3339 timestamp; required with --audit-policy and
+                        fixed for the whole run (default: None)
+  --plan-catalog CATALOG
+                        enable offline joint fix planning using the given
+                        local JSON version catalog; the catalog also replaces
+                        the online vulnerability service, so auditing stays
+                        fully local (default: None)
+  --plan-marker-env KEY=VALUE
+                        set one PEP 508 marker environment variable for
+                        dependency activation during joint planning; may be
+                        given multiple times. No platform values are inferred,
+                        and extras are never activated (default: [])
+  --plan-marker-env-file FILE
+                        load the joint-planning marker environment from a JSON
+                        file containing a flat string-to-string object;
+                        --plan-marker-env entries take precedence (default:
+                        None)
+  --plan-expansion-budget N
+                        cap the number of version-binding expansions during
+                        joint planning; when the cap is reached the result is
+                        reported as inconclusive rather than optimal (default:
+                        None)
 ```
 <!-- @end-pip-audit-help@ -->
 
@@ -304,6 +337,73 @@ three statuses:
 See [docs/joint-planning/README.md](docs/joint-planning/README.md) for the
 catalog schema, search/optimality discussion and a socket-disabled offline
 demo.
+
+### Scoped, time-limited vulnerability policies
+
+`--ignore-vuln` is a blunt instrument: it silences a report globally, with no
+expiry, no version bound and no audit trail. For accepted risks that need to
+be *reviewed*, pass a local JSON **policy** instead:
+
+```console
+$ pip-audit --audit-policy policy.json --audit-time 2026-11-28T00:00:00Z
+```
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "TICKET-1234",
+      "package": "Example.Package",
+      "versions": "<2.0",
+      "vulnerabilities": ["CVE-2024-0001"],
+      "decision": "exempt",
+      "reason": "not reachable in our deployment",
+      "expires": "2026-12-31T23:59:59Z"
+    }
+  ]
+}
+```
+
+Each entry has a unique `id`, a package name, a PEP 440 version range, one or
+more vulnerability IDs, a decision (`exempt` or `retain`), a free-text
+`reason` and a UTC `expires` timestamp. Semantics:
+
+* **Identity is grouped, not per record.** For one package version, raw
+  records whose `{id} | aliases` sets intersect (directly or transitively)
+  describe one vulnerability and receive one disposition. This is the same
+  grouping the auditor, the fix resolver and the joint planner apply, so a
+  waiver can never be observed for one record of a group and ignored for
+  another. Grouping never crosses package or version boundaries.
+* **Scope is exact.** An entry binds only when the canonicalized package name
+  is equal and the actual version falls inside the range. The currently
+  installed version and every planned candidate are judged independently: an
+  exemption for the installed version never certifies an upgrade target.
+* **Time is the caller's.** `--audit-time` (or `audit_time=` in the library)
+  fixes the instant used to evaluate expiry. An entry is effective strictly
+  before its `expires`; at or after that instant it has no effect. Because the
+  instant is captured once, a run that crosses an expiry boundary keeps its
+  decisions.
+* **Retain beats exempt.** Within one package version, if any effective
+  `retain` entry matches the group, the group stays a finding; otherwise an
+  effective `exempt` entry accepts it; otherwise it is unmatched (a finding,
+  exactly as if no policy had been supplied).
+* **Evidence is preserved.** Exempted groups are still reported: the JSON
+  output keeps every raw record's `id`, `aliases` and `description`, adds the
+  group label, the `disposition` and the decisive `policy_id`, and emits a
+  top-level `policy` block with `exempted` / `retained` / `unmatched` /
+  `unexempted` counts. The CLI summary and exit status count only unexempted
+  groups, so an all-exempted audit exits zero without pretending nothing was
+  found.
+* **Fail closed.** A missing or malformed policy, a duplicate entry ID, an
+  invalid version range/decision, or an unparsable timestamp is rejected
+  before any vulnerability service is queried or any fix is executed. It
+  never degrades into a policy-free run.
+
+Without `--audit-policy`, behavior is exactly as before. The same policy is
+honored by the library (`pip_audit._policy.load_policy`,
+`AuditOptions(policy=...)`, `resolve_fix_versions(..., policy=...)` and
+`joint_fix_plan(..., policy=..., audit_time=...)`).
 
 ## Examples
 

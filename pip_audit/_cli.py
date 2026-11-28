@@ -46,12 +46,14 @@ from pip_audit._plan import (
     plan_is_applicable,
     plan_to_fix_versions,
 )
+from pip_audit._policy import PolicyError, VulnerabilityPolicy, load_policy
 from pip_audit._service import EcosystemsService, OsvService, PyPIService
 from pip_audit._service.interface import ConnectionError as VulnServiceConnectionError
 from pip_audit._service.interface import (
     Dependency,
     ResolvedDependency,
     SkippedDependency,
+    VulnerabilityDisposition,
     VulnerabilityResult,
     VulnerabilityService,
 )
@@ -452,6 +454,23 @@ def _parser() -> argparse.ArgumentParser:  # pragma: no cover
         "provided",
     )
     parser.add_argument(
+        "--audit-policy",
+        type=Path,
+        metavar="POLICY",
+        default=None,
+        help="apply a scoped, time-limited vulnerability policy from the given local JSON file; "
+        "entries match a canonical package name, a PEP 440 version range and vulnerability IDs, "
+        "and only take effect before their UTC 'expires' instant",
+    )
+    parser.add_argument(
+        "--audit-time",
+        type=str,
+        metavar="TIMESTAMP",
+        default=None,
+        help="the UTC instant used to evaluate policy expiry, as an RFC 3339 timestamp; required "
+        "with --audit-policy and fixed for the whole run",
+    )
+    parser.add_argument(
         "--plan-catalog",
         type=Path,
         metavar="CATALOG",
@@ -534,12 +553,44 @@ def _dep_source_from_project_path(
     _fatal(f"couldn't find a supported project file in {project_path}")
 
 
+def _is_exempt(vuln: VulnerabilityResult) -> bool:
+    """Whether a result's group carries an effective ``exempt`` disposition."""
+    match = getattr(vuln, "policy", None)
+    return match is not None and match.disposition is VulnerabilityDisposition.Exempt
+
+
+def load_policy_cli(
+    path: Path | None, audit_time: str | None
+) -> VulnerabilityPolicy | None:  # pragma: no cover - thin wrapper
+    """
+    Load a vulnerability policy for the CLI, translating validation failures
+    into fatal errors.
+
+    This runs before any vulnerability service is constructed or queried and
+    before any fix is executed, so a malformed policy or timestamp can never
+    degrade into a policy-free run.
+    """
+    if path is None:
+        if audit_time is not None:
+            _fatal("--audit-time requires --audit-policy")
+        return None
+    if audit_time is None:
+        _fatal("--audit-policy requires --audit-time")
+    try:
+        return load_policy(path, audit_time)
+    except PolicyError as e:
+        _fatal(str(e))
+
+
 def audit() -> None:  # pragma: no cover
     """
     The primary entrypoint for `pip-audit`.
     """
     parser = _parser()
     args = _parse_args(parser)
+
+    # Reject an invalid policy before touching the network or the environment.
+    policy = load_policy_cli(args.audit_policy, args.audit_time)
 
     service: VulnerabilityService
     if args.plan_catalog is not None:
@@ -647,14 +698,24 @@ def audit() -> None:  # pragma: no cover
         # `--dry-run` only affects the auditor if `--fix` is also not supplied,
         # since the combination of `--dry-run` and `--fix` implies that the user
         # wants to dry-run the "fix" step instead of the "audit" step
-        auditor = Auditor(service, options=AuditOptions(dry_run=args.dry_run and not args.fix))
+        auditor = Auditor(
+            service,
+            options=AuditOptions(dry_run=args.dry_run and not args.fix, policy=policy),
+        )
 
         result: dict[Dependency, list[VulnerabilityResult]] = {}
         pkg_count = 0
         vuln_count = 0
         skip_count = 0
         vuln_ignore_count = 0
+        exempt_count = 0
         vulns_to_ignore = set(args.ignore_vulns)
+
+        def _blocking(vulns: list[VulnerabilityResult]) -> list[VulnerabilityResult]:
+            if policy is None:
+                return vulns
+            return [v for v in vulns if not _is_exempt(v)]
+
         try:
             for spec, vulns in auditor.audit(source):
                 if spec.is_skipped():
@@ -673,7 +734,15 @@ def audit() -> None:  # pragma: no cover
                     vuln_ignore_count += len(vulns) - len(filtered_vulns)
                     vulns = filtered_vulns
                 result[spec] = vulns
-                if len(vulns) > 0:
+                if policy is not None:
+                    # Exempt groups stay in the report but never count as
+                    # findings; unexempted ones (retain or unmatched) do.
+                    blocking = _blocking(vulns)
+                    exempt_count += len(vulns) - len(blocking)
+                    if blocking:
+                        pkg_count += 1
+                        vuln_count += len(blocking)
+                elif len(vulns) > 0:
                     pkg_count += 1
                     vuln_count += len(vulns)
         except DependencySourceError as e:
@@ -696,9 +765,7 @@ def audit() -> None:  # pragma: no cover
             if args.plan_expansion_budget is not None and args.plan_expansion_budget < 0:
                 _fatal("--plan-expansion-budget must be non-negative")
             try:
-                marker_env = parse_marker_env(
-                    args.plan_marker_env, args.plan_marker_env_file
-                )
+                marker_env = parse_marker_env(args.plan_marker_env, args.plan_marker_env_file)
             except MarkerEnvironmentError as e:
                 _fatal(str(e))
             manifest = build_manifest(result.keys())
@@ -707,6 +774,7 @@ def audit() -> None:  # pragma: no cover
                 marker_env,
                 manifest,
                 ignored_vulns=vulns_to_ignore,
+                policy=policy,
                 expansion_budget=args.plan_expansion_budget,
             )
             _print_plan_summary(plan, state)
@@ -733,14 +801,20 @@ def audit() -> None:  # pragma: no cover
                     try:
                         source.fix(fix_version)
                         fixed_pkg_count += 1
-                        fixed_vuln_count += len(result[fix_version.dep])
+                        fixed_vuln_count += len(_blocking(result[fix_version.dep]))
                     except DependencySourceError as dse:
                         skip_reason = str(dse)
                         logger.debug(skip_reason)
                         fix_version = SkippedFixVersion(fix_version.dep, skip_reason)
                     fixes.append(fix_version)
             else:
-                for fix in resolve_fix_versions(service, result, state):
+                # Preserve the exact legacy call shape when no policy is
+                # active, so existing callers/monkeypatches keep working.
+                if policy is None:
+                    fixes_iter = resolve_fix_versions(service, result, state)
+                else:
+                    fixes_iter = resolve_fix_versions(service, result, state, policy=policy)
+                for fix in fixes_iter:
                     if args.dry_run:
                         if fix.is_skipped():
                             fix = cast(SkippedFixVersion, fix)
@@ -750,7 +824,9 @@ def audit() -> None:  # pragma: no cover
                             )
                         else:
                             fix = cast(ResolvedFixVersion, fix)
-                            logger.info(f"Dry run: would have upgraded {fix.dep.name} to {fix.version}")
+                            logger.info(
+                                f"Dry run: would have upgraded {fix.dep.name} to {fix.version}"
+                            )
                         continue
 
                     if not fix.is_skipped():
@@ -758,7 +834,7 @@ def audit() -> None:  # pragma: no cover
                         try:
                             source.fix(fix)
                             fixed_pkg_count += 1
-                            fixed_vuln_count += len(result[fix.dep])
+                            fixed_vuln_count += len(_blocking(result[fix.dep]))
                         except DependencySourceError as dse:
                             skip_reason = str(dse)
                             logger.debug(skip_reason)
@@ -774,8 +850,11 @@ def audit() -> None:  # pragma: no cover
         summary_msg = (
             f"Found {vuln_count} known "
             f"{'vulnerability' if vuln_count == 1 else 'vulnerabilities'}"
-            f"{ignored} in {pkg_count} {'package' if pkg_count == 1 else 'packages'}"
+            f"{ignored}"
         )
+        if exempt_count:
+            summary_msg += f", exempted {exempt_count}"
+        summary_msg += f" in {pkg_count} {'package' if pkg_count == 1 else 'packages'}"
         if args.fix and plan is None:
             summary_msg += (
                 f" and fixed {fixed_vuln_count} "
@@ -797,14 +876,18 @@ def audit() -> None:  # pragma: no cover
         summary_msg = "No known vulnerabilities found"
         if vuln_ignore_count:
             summary_msg += f", {vuln_ignore_count} ignored"
+        if exempt_count:
+            summary_msg += f", {exempt_count} exempted"
 
         print(
             summary_msg,
             file=sys.stderr,
         )
         # If our output format is a "manifest" format we always emit it,
-        # even if nothing other than a dependency summary is present.
-        if skip_count > 0 or plan is not None or formatter.is_manifest:
+        # even if nothing other than a dependency summary is present. A
+        # policy run also always emits the report so exempted groups stay
+        # visible as evidence.
+        if skip_count > 0 or plan is not None or policy is not None or formatter.is_manifest:
             with _output_io(args.output) as io:
                 print(formatter.format(result, fixes, plan), file=io)
         if plan is not None and not plan_is_applicable(plan):
