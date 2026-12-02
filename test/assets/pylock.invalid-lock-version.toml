@@ -1,0 +1,6 @@
+lock-version = 'not-a-version'
+environments = ["sys_platform == 'linux'"]
+
+[[packages]]
+name = 'attrs'
+version = '25.1.0'

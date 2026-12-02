@@ -135,8 +135,8 @@ python -m pip_audit --help
 
 <!-- @begin-pip-audit-help@ -->
 ```
-usage: pip-audit [-h] [-V] [-l] [-r REQUIREMENT] [--locked] [-f FORMAT]
-                 [-s SERVICE] [--osv-url OSV_URL] [-d] [-S]
+usage: pip-audit [-h] [-V] [-l] [-r REQUIREMENT] [--locked] [--public-only]
+                 [-f FORMAT] [-s SERVICE] [--osv-url OSV_URL] [-d] [-S]
                  [--desc [{on,off,auto}]] [--aliases [{on,off,auto}]]
                  [--cache-dir CACHE_DIR] [--progress-spinner {on,off}]
                  [--timeout TIMEOUT] [--path PATH] [-v] [--fix]
@@ -162,6 +162,12 @@ options:
   --locked              audit lock files from the local Python project. This
                         flag only applies to auditing from project paths
                         (default: False)
+  --public-only         with `--locked`: audit only public packages, keeping
+                        internal package names local. A package is public only
+                        when every lockfile record for it has a resolvable
+                        version and only wheels or sdists served from
+                        files.pythonhosted.org over HTTPS. Results are emitted
+                        as JSON (default: False)
   -f FORMAT, --format FORMAT
                         the format to emit audit results in (choices: columns,
                         json, cyclonedx-json, cyclonedx-xml, markdown)
@@ -306,6 +312,54 @@ No known vulnerabilities found
 
 `pip-audit` searches the provided path for various Python "project" files.
 At the moment, only `pyproject.toml` and `pylock.*.toml` are supported.
+
+Audit only the public packages in a project's lockfiles, keeping internal
+package names on the local machine:
+
+```console
+$ pip-audit --locked --public-only -f json .
+{
+  "dependencies": [
+    {
+      "name": "attrs",
+      "version": "25.1.0",
+      "lockfile": "pylock.toml",
+      "audit_status": "audited",
+      "vulns": []
+    },
+    {
+      "name": "internal-thing",
+      "version": null,
+      "lockfile": "pylock.toml",
+      "audit_status": "withheld"
+    }
+  ]
+}
+```
+
+In this mode, a package record is treated as public only when it has a
+resolvable version and at least one wheel or sdist, and every artifact URL is
+an HTTPS URL on `files.pythonhosted.org` without user information or a
+non-default port. Records with a `vcs`, `directory`, or `archive` source are
+never public, and markers are not considered. If any record for a package
+fails these conditions, every record with the same (canonicalized) package
+name is withheld across all of the lockfiles. Withheld records are never sent
+to the vulnerability service. Each public package/version pair is queried at
+most once.
+
+Each emitted record carries `name`, `version` (`null` when the lockfile omits
+it), `lockfile`, and `audit_status`:
+
+* `audited`: the package was queried; the record additionally includes its
+  `vulns` in the same shape as the normal JSON output.
+* `withheld`: the record was kept locally and not sent to the service.
+* `unavailable`: the package was eligible but the service skipped it or
+  returned no result for it.
+
+`--public-only` requires `--locked`, a project directory, and the JSON format;
+it cannot be combined with `--fix` or `--dry-run`. Usage and input errors exit
+with code `2`. A run exits `1` when an audited package has a vulnerability or
+when any eligible package could not be fully audited, and `0` otherwise.
 
 Audit dependencies when there are vulnerabilities present:
 

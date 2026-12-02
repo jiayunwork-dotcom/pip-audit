@@ -1,0 +1,5 @@
+lock-version = '1.0'
+environments = ["sys_platform == 'linux'"]
+
+[packages]
+attrs = { version = '25.1.0' }

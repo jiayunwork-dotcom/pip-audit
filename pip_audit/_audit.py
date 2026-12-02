@@ -7,11 +7,28 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
-from pip_audit._dependency_source import DependencySource
-from pip_audit._service import Dependency, VulnerabilityResult, VulnerabilityService
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
+
+from pip_audit._dependency_source import DependencySource, DependencySourceError
+from pip_audit._dependency_source.pylock import PyLockPackage, PyLockSource
+from pip_audit._format.json import JsonFormat
+from pip_audit._service import (
+    Dependency,
+    ResolvedDependency,
+    VulnerabilityResult,
+    VulnerabilityService,
+)
 
 logger = logging.getLogger(__name__)
+
+# The only host that public package artifacts may be downloaded from.
+_PUBLIC_ARTIFACT_HOST = "files.pythonhosted.org"
+
+# PEP 751 record keys that identify non-index (non-public) package sources.
+_NON_PUBLIC_SOURCE_KEYS = ("vcs", "directory", "archive")
 
 
 def _add_unique_vulnerability(
@@ -30,6 +47,90 @@ def _add_unique_vulnerability(
 
     seen_aliases.update(vuln.aliases | {vuln.id})
     unique_vulns.append(vuln)
+
+
+def _unique_vulnerabilities(vulns: list[VulnerabilityResult]) -> list[VulnerabilityResult]:
+    """
+    Collapse alias-overlapping vulnerability results into unique results.
+
+    `PYSEC`-identified results are given priority over other results.
+    """
+    unique_vulns: list[VulnerabilityResult] = []
+    seen_aliases: set[str] = set()
+
+    # First pass, add all PYSEC vulnerabilities and track their alias sets.
+    for v in vulns:
+        if not v.id.startswith("PYSEC"):
+            continue
+        _add_unique_vulnerability(unique_vulns, seen_aliases, v)
+
+    # Second pass: add any non-PYSEC vulnerabilities.
+    for v in vulns:
+        _add_unique_vulnerability(unique_vulns, seen_aliases, v)
+
+    return unique_vulns
+
+
+def _is_public_artifact_url(url: object) -> bool:
+    """
+    Return whether `url` is an HTTPS `files.pythonhosted.org` artifact URL.
+
+    The URL must not carry any user information and must use the default
+    HTTPS port (or no port at all).
+    """
+    if not isinstance(url, str):
+        return False
+
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https":
+            return False
+        if parsed.hostname != _PUBLIC_ARTIFACT_HOST:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        # `port` is a property that raises on an out-of-range value.
+        port = parsed.port
+    except ValueError:
+        return False
+
+    if port is not None and port != 443:
+        return False
+    return True
+
+
+def _is_public_package(data: dict) -> bool:
+    """
+    Return whether a PEP 751 `packages` record describes a public package.
+
+    A record is public only when it carries at least one `wheels` or `sdist`
+    artifact and every artifact URL points at `files.pythonhosted.org` over
+    HTTPS, without user information or a non-default port. Records with a
+    `vcs`, `directory`, or `archive` source are never public. Markers are not
+    considered.
+    """
+    if any(data.get(key) is not None for key in _NON_PUBLIC_SOURCE_KEYS):
+        return False
+
+    artifacts = list(data.get("wheels") or [])
+    sdist = data.get("sdist")
+    if sdist is not None:
+        # The PEP 751 `sdist` is a single table, but tolerate a list here.
+        if isinstance(sdist, list):
+            artifacts.extend(sdist)
+        else:
+            artifacts.append(sdist)
+
+    if not artifacts:
+        return False
+
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            return False
+        if not _is_public_artifact_url(artifact.get("url")):
+            return False
+
+    return True
 
 
 @dataclass(frozen=True)
@@ -84,22 +185,108 @@ class Auditor:
             yield from ()
         else:
             for dep, vulns in self._service.query_all(specs):
-                unique_vulns: list[VulnerabilityResult] = []
-                seen_aliases: set[str] = set()
+                yield dep, _unique_vulnerabilities(vulns)
 
-                # First pass, add all PYSEC vulnerabilities and track their
-                # alias sets.
-                for v in vulns:
-                    if not v.id.startswith("PYSEC"):
-                        continue
+    def audit_public(self, source: PyLockSource) -> list[dict]:
+        """
+        Audit only the public packages discovered in a set of lockfiles.
 
-                    _add_unique_vulnerability(unique_vulns, seen_aliases, v)
+        The lockfiles are read in full before the vulnerability service is
+        contacted, so this audit uses the data as it was read even if the
+        lockfiles change while the service is being queried. Each public
+        package/version pair (compared by canonicalized name and equivalent
+        version) is queried at most once; records that can't be sent to the
+        service are kept locally and reported as `withheld`.
 
-                # Second pass: add any non-PYSEC vulnerabilities.
-                for v in vulns:
-                    # If we've already seen this vulnerability by another name,
-                    # don't add it. Instead, find the previous result and update
-                    # its alias set.
-                    _add_unique_vulnerability(unique_vulns, seen_aliases, v)
+        Returns a list of JSON-style records, matching the `dependencies`
+        array of `pip-audit`'s JSON output, in lockfile path order with each
+        lockfile's in-file order preserved. Every record has `name`,
+        `version` (`null` when unspecified), `lockfile`, and `audit_status`
+        fields; `audited` records additionally carry their `vulns`.
 
-                yield dep, unique_vulns
+        Raises `ValueError` on any usage or input error, including unreadable
+        or malformed lockfiles and unparseable package versions.
+        """
+        if self._options.dry_run:
+            raise ValueError("public-only auditing does not support dry runs")
+        if not isinstance(source, PyLockSource):
+            raise ValueError("audit_public requires a PyLockSource dependency source")
+
+        try:
+            packages = source.read_packages()
+        except DependencySourceError as e:
+            raise ValueError(str(e)) from e
+
+        @dataclass(frozen=True)
+        class _Entry:
+            package: PyLockPackage
+            canonical_name: str
+            version: Version | None
+
+        entries: list[_Entry] = []
+        for package in packages:
+            canonical_name = canonicalize_name(package.name)
+            version: Version | None = None
+            if package.version is not None:
+                try:
+                    version = Version(package.version)
+                except InvalidVersion as e:
+                    raise ValueError(
+                        f"{package.lockfile}: invalid version for package "
+                        f"{package.name!r}: {package.version!r}"
+                    ) from e
+            entries.append(_Entry(package, canonical_name, version))
+
+        # Any record that fails the public conditions withholds every record
+        # that shares its canonicalized name, in any lockfile.
+        withheld_names: set[str] = set()
+        for entry in entries:
+            if entry.version is None or not _is_public_package(entry.package.data):
+                withheld_names.add(entry.canonical_name)
+
+        # Query each canonical name/equivalent version pair at most once, and
+        # only after the whole batch has been read.
+        query_specs: dict[tuple[str, Version], ResolvedDependency] = {}
+        for entry in entries:
+            if entry.canonical_name in withheld_names or entry.version is None:
+                continue
+            key = (entry.canonical_name, entry.version)
+            if key not in query_specs:
+                query_specs[key] = ResolvedDependency(entry.package.name, entry.version)
+
+        vulns_by_key: dict[tuple[str, Version], list[VulnerabilityResult]] = {}
+        skipped_names: set[str] = set()
+        for dep, vulns in self._service.query_all(iter(query_specs.values())):
+            if dep.is_skipped():
+                # A skipped result carries no version, so it withholds every
+                # queried version of the package.
+                skipped_names.add(dep.canonical_name)
+                continue
+            assert isinstance(dep, ResolvedDependency)
+            key = (dep.canonical_name, dep.version)
+            vulns_by_key[key] = _unique_vulnerabilities(vulns)
+
+        json_format = JsonFormat(output_desc=True, output_aliases=True)
+        records: list[dict] = []
+        for entry in entries:
+            record: dict = {
+                "name": entry.package.name,
+                "version": entry.package.version,
+                "lockfile": entry.package.lockfile.name,
+            }
+            if entry.canonical_name in withheld_names or entry.version is None:
+                record["audit_status"] = "withheld"
+            elif entry.canonical_name in skipped_names:
+                record["audit_status"] = "unavailable"
+            else:
+                key = (entry.canonical_name, entry.version)
+                vulns = vulns_by_key.get(key)
+                if vulns is None:
+                    # The service didn't return a result for this package.
+                    record["audit_status"] = "unavailable"
+                else:
+                    record["audit_status"] = "audited"
+                    record["vulns"] = [json_format._format_vuln(v) for v in vulns]
+            records.append(record)
+
+        return records

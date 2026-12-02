@@ -8,6 +8,16 @@ All versions prior to 0.0.9 are untracked.
 
 ## [Unreleased]
 
+### Added
+
+* `pip-audit` now supports `--public-only` with `--locked`, which audits only
+  public packages from `pylock.*.toml` lockfiles and keeps internal package
+  names local. A record is public only when it has a resolvable version and
+  wheels or sdists served exclusively from `files.pythonhosted.org` over
+  HTTPS; any non-public record withholds every same-named record. Results are
+  emitted as JSON via the CLI (`pip-audit --locked --public-only -f json DIR`)
+  or programmatically via `Auditor(service).audit_public(PyLockSource(paths))`.
+
 ### Fixed
 
 * Editable requirements skipped with `--skip-editable` no longer require a hash

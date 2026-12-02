@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import enum
+import json
 import logging
 import os
 import sys
@@ -226,6 +227,15 @@ def _parser() -> argparse.ArgumentParser:  # pragma: no cover
         action="store_true",
         help="audit lock files from the local Python project. This "
         "flag only applies to auditing from project paths",
+    )
+    parser.add_argument(
+        "--public-only",
+        action="store_true",
+        help="with `--locked`: audit only public packages, keeping internal "
+        "package names local. A package is public only when every lockfile "
+        "record for it has a resolvable version and only wheels or sdists "
+        "served from files.pythonhosted.org over HTTPS. Results are emitted "
+        "as JSON",
     )
     parser.add_argument(
         "-f",
@@ -458,6 +468,49 @@ def audit() -> None:  # pragma: no cover
     output_desc = args.desc.to_bool(args.format)
     output_aliases = args.aliases.to_bool(args.format)
     formatter = args.format.to_format(output_desc, output_aliases)
+
+    # The public-only workflow has its own, narrower input and output model.
+    if args.public_only:
+        if not args.locked:
+            parser.error("The --public-only flag can only be used with --locked")
+        if args.project_path is None:
+            parser.error("The --public-only flag requires a project directory")
+        if args.fix:
+            parser.error("The --public-only flag cannot be used with --fix")
+        if args.dry_run:
+            parser.error("The --public-only flag cannot be used with --dry-run")
+        if args.format is not OutputFormatChoice.Json:
+            parser.error("The --public-only flag can only be used with -f json")
+
+        project_path: Path = args.project_path
+        if not project_path.is_dir():
+            parser.error(f"invalid project directory: {project_path}")
+
+        lockfiles = sorted(
+            list(project_path.glob("pylock.*.toml"))
+            + ([project_path / "pylock.toml"] if (project_path / "pylock.toml").is_file() else []),
+            key=lambda p: p.name,
+        )
+        if not lockfiles:
+            parser.error(f"no lockfiles found in {project_path}")
+
+        auditor = Auditor(service)
+        try:
+            records = auditor.audit_public(PyLockSource(lockfiles))
+        except ValueError as e:
+            parser.error(str(e))
+
+        with _output_io(args.output) as io:
+            print(json.dumps({"dependencies": records}), file=io)
+
+        # Withheld packages are intentionally kept local, but vulnerabilities
+        # and any package we couldn't fully audit make the run incomplete.
+        if any(record["audit_status"] == "unavailable" for record in records) or any(
+            record["audit_status"] == "audited" and len(record.get("vulns", [])) > 0
+            for record in records
+        ):
+            sys.exit(1)
+        sys.exit(0)
 
     # Check for flags that are only valid with project paths
     if args.project_path is None:
