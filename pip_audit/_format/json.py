@@ -43,17 +43,30 @@ class JsonFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        checks: list[Any] | None = None,
     ) -> str:
         """
         Returns a JSON formatted string for a given mapping of dependencies to vulnerability
         results.
 
         See `VulnerabilityFormat.format`.
+
+        When `checks` is supplied (by a completeness-requiring OSV audit),
+        the per-query `checks` array is appended to the output document.
         """
         output_json = {
             "dependencies": [self._format_dep(dep, vulns) for dep, vulns in result.items()],
             "fixes": [self._format_fix(f) for f in fixes],
         }
+        if checks is not None:
+            output_json["checks"] = [
+                {
+                    "name": check.name,
+                    "version": check.version,
+                    "status": "complete" if check.complete else "incomplete",
+                }
+                for check in checks
+            ]
         return json.dumps(output_json)
 
     def _format_dep(

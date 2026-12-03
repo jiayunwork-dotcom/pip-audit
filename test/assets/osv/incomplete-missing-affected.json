@@ -1,0 +1,25 @@
+{
+  "vulns": [
+    {
+      "id": "PYSEC-VULN-1",
+      "schema_version": "1.6.0",
+      "summary": "A readable advisory with a fix version",
+      "affected": [
+        {
+          "package": { "name": "affected-pkg", "ecosystem": "PyPI" },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [{ "introduced": "0" }, { "fixed": "1.1.0" }]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MYSTERY-ADVISORY-1",
+      "schema_version": "1.6.0",
+      "summary": "An advisory that omits its affected list, so its range cannot be interpreted"
+    }
+  ]
+}

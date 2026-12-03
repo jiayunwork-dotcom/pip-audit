@@ -1,0 +1,25 @@
+{
+  "vulns": [
+    {
+      "id": "PYSEC-VULN-1",
+      "schema_version": "1.6.0",
+      "summary": "A readable advisory with a fix version",
+      "affected": [
+        {
+          "package": { "name": "schema-pkg", "ecosystem": "PyPI" },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [{ "introduced": "0" }, { "fixed": "1.1.0" }]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "FUTURE-ADVISORY-1",
+      "schema_version": "2.0.0",
+      "summary": "An advisory using a schema major version pip-audit does not understand"
+    }
+  ]
+}

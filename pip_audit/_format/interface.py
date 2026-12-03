@@ -5,6 +5,7 @@ Interfaces for formatting vulnerability results into a string representation.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 import pip_audit._fix as fix
 import pip_audit._service as service
@@ -43,8 +44,12 @@ class VulnerabilityFormat(ABC):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        checks: list[Any] | None = None,
     ) -> str:  # pragma: no cover
         """
         Convert a mapping of dependencies to vulnerabilities into a string.
+
+        `checks` is only supplied by completeness-requiring OSV audits;
+        formats that do not model per-query checks ignore it.
         """
         raise NotImplementedError

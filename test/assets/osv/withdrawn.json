@@ -1,0 +1,10 @@
+{
+  "vulns": [
+    {
+      "id": "WITHDRAWN-1",
+      "schema_version": "1.6.0",
+      "withdrawn": "2024-01-02T03:04:05.000Z",
+      "summary": "A withdrawn advisory that must be ignored without affecting completeness"
+    }
+  ]
+}

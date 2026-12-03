@@ -401,7 +401,43 @@ def _parser() -> argparse.ArgumentParser:  # pragma: no cover
         "this can only be used with hashed requirements files or if the `--no-deps` flag has been "
         "provided",
     )
+    parser.add_argument(
+        "--require-complete-osv",
+        action="store_true",
+        help="require complete OSV responses instead of silently skipping advisories that "
+        "pip-audit cannot interpret; can only be used with `-r REQUIREMENT`, `--disable-pip`, "
+        "`--no-deps`, `-s osv`, and `-f json`. Any unreadable advisory (an unsupported schema "
+        "major version or a missing `affected` list) makes the audit incomplete: readable "
+        "vulnerabilities are still reported, but the run exits 2 without applying fixes",
+    )
+    parser.add_argument(
+        "--osv-jobs",
+        type=_positive_int,
+        metavar="N",
+        default=argparse.SUPPRESS,
+        help="maximum number of OSV requests allowed to be in flight at once during a "
+        "`--require-complete-osv` audit; must be a positive integer (default: 1). This flag can "
+        "only be used with `--require-complete-osv`",
+    )
     return parser
+
+
+def _positive_int(value: str) -> int:
+    """
+    Parse a strictly positive integer for `--osv-jobs`, failing argparse-style
+    (exit code 2) on anything else.
+    """
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid positive integer value for --osv-jobs: {value!r}"
+        )
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(
+            f"--osv-jobs must be a positive integer, got {value!r}"
+        )
+    return parsed
 
 
 def _parse_args(parser: argparse.ArgumentParser) -> argparse.Namespace:  # pragma: no cover
@@ -446,6 +482,120 @@ def _dep_source_from_project_path(
     # TODO: Checks for setup.py and other project files will go here.
 
     _fatal(f"couldn't find a supported project file in {project_path}")
+
+
+def _audit_complete_osv(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    formatter: VulnerabilityFormat,
+    source: DependencySource,
+    auditor: Auditor,
+    state: AuditState,
+) -> None:
+    """
+    Run the completeness-requiring OSV workflow and terminate the process.
+
+    Every OSV query (initial scans and fix rechecks) completes before any
+    dependency file is written. When one or more responses are incomplete,
+    the readable results and the per-query `checks` are still emitted, but no
+    fixes are applied and the process exits with code 2.
+    """
+    try:
+        complete_result = auditor.audit_complete(
+            source,
+            jobs=args.osv_jobs,
+            fix=args.fix,
+            state=state,
+        )
+    except DependencySourceError as e:
+        _fatal(str(e))
+    except VulnServiceConnectionError as e:
+        logger.error(str(e))
+        _fatal(
+            "Tip: your network may be blocking this service. "
+            "Try another service with `-s SERVICE`"
+        )
+
+    result = complete_result.result
+
+    # Honor --ignore-vuln without re-querying anything; ignored
+    # vulnerabilities simply disappear from the reported results.
+    vulns_to_ignore = set(args.ignore_vulns)
+    vuln_count = 0
+    pkg_count = 0
+    skip_count = 0
+    if vulns_to_ignore:
+        for spec, vulns in list(result.items()):
+            if not spec.is_skipped():
+                result[spec] = [v for v in vulns if not v.has_any_id(vulns_to_ignore)]
+    for spec, vulns in result.items():
+        if spec.is_skipped():
+            skip_count += 1
+        elif vulns:
+            pkg_count += 1
+            vuln_count += len(vulns)
+
+    if not complete_result.complete:
+        # The audit is not trustworthy as an exhaustive result: report
+        # everything readable, but never write fixes back.
+        logger.error(
+            "OSV audit is incomplete: one or more advisories could not be fully interpreted"
+        )
+        with _output_io(args.output) as io:
+            print(formatter.format(result, [], complete_result.checks), file=io)
+        sys.exit(2)
+
+    fixes = complete_result.fixes
+    if args.fix:
+        # All responses were complete, so the ordinary fix rules apply: only
+        # now, after the entire round has finished, do we write back.
+        fixed_pkg_count = 0
+        fixed_vuln_count = 0
+        for fix_version in fixes:
+            if not fix_version.is_skipped():
+                fix_version = cast(ResolvedFixVersion, fix_version)
+                try:
+                    source.fix(fix_version)
+                    fixed_pkg_count += 1
+                    fixed_vuln_count += len(result[fix_version.dep])
+                except DependencySourceError as dse:
+                    skip_reason = str(dse)
+                    logger.debug(skip_reason)
+                    fix_version = SkippedFixVersion(fix_version.dep, skip_reason)
+        if vuln_count > 0:
+            print(
+                f"Found {vuln_count} known "
+                f"{'vulnerability' if vuln_count == 1 else 'vulnerabilities'} and fixed "
+                f"{fixed_vuln_count} "
+                f"{'vulnerability' if fixed_vuln_count == 1 else 'vulnerabilities'} "
+                f"in {fixed_pkg_count} "
+                f"{'package' if fixed_pkg_count == 1 else 'packages'}",
+                file=sys.stderr,
+            )
+
+    if vuln_count > 0:
+        if not args.fix:
+            print(
+                f"Found {vuln_count} known "
+                f"{'vulnerability' if vuln_count == 1 else 'vulnerabilities'} in "
+                f"{pkg_count} {'package' if pkg_count == 1 else 'packages'}",
+                file=sys.stderr,
+            )
+        with _output_io(args.output) as io:
+            print(formatter.format(result, fixes, complete_result.checks), file=io)
+        if args.fix:
+            # Mirror the ordinary fix workflow: a clean bill of health only
+            # once every vulnerable package was actually upgraded. A skipped
+            # fix (e.g. no available fix version) keeps the run failing.
+            unresolved = sum(1 for fix_version in fixes if fix_version.is_skipped())
+            sys.exit(1 if unresolved else 0)
+        sys.exit(1)
+    else:
+        print("No known vulnerabilities found", file=sys.stderr)
+        if skip_count > 0 or formatter.is_manifest:
+            with _output_io(args.output) as io:
+                print(formatter.format(result, fixes, complete_result.checks), file=io)
+        sys.exit(0)
 
 
 def audit() -> None:  # pragma: no cover
@@ -530,6 +680,34 @@ def audit() -> None:  # pragma: no cover
         elif args.disable_pip:
             parser.error("The --disable-pip flag can only be used with --requirement (-r)")
 
+    # The complete-OSV workflow has a deliberately narrow invocation shape and
+    # is validated before any service query is made. `--osv-jobs` uses the
+    # SUPPRESS default, so the attribute's mere presence detects the flag even
+    # when its value is the same as the effective default of 1.
+    osv_jobs_supplied = hasattr(args, "osv_jobs")
+    if args.require_complete_osv or osv_jobs_supplied:
+        if not args.require_complete_osv:
+            parser.error("The --osv-jobs flag can only be used with --require-complete-osv")
+        if args.requirements is None:
+            parser.error(
+                "The --require-complete-osv flag can only be used with --requirement (-r)"
+            )
+        if not args.disable_pip:
+            parser.error(
+                "The --require-complete-osv flag can only be used with --disable-pip"
+            )
+        if not args.no_deps:
+            parser.error("The --require-complete-osv flag can only be used with --no-deps")
+        if args.vulnerability_service is not VulnerabilityServiceChoice.Osv:
+            parser.error("The --require-complete-osv flag can only be used with -s osv")
+        if args.format is not OutputFormatChoice.Json:
+            parser.error("The --require-complete-osv flag can only be used with -f json")
+        if args.dry_run:
+            parser.error("The --require-complete-osv flag cannot be used with --dry-run")
+        # Default the actual job count only after the mode has been validated.
+        if not osv_jobs_supplied:
+            args.osv_jobs = 1
+
     # Nudge users to consider alternate workflows.
     if args.require_hashes and args.no_deps:
         logger.warning("The --no-deps flag is redundant when used with --require-hashes")
@@ -596,6 +774,10 @@ def audit() -> None:  # pragma: no cover
         # since the combination of `--dry-run` and `--fix` implies that the user
         # wants to dry-run the "fix" step instead of the "audit" step
         auditor = Auditor(service, options=AuditOptions(dry_run=args.dry_run and not args.fix))
+
+        if args.require_complete_osv:
+            _audit_complete_osv(args, parser, formatter, source, auditor, state)
+            return
 
         result: dict[Dependency, list[VulnerabilityResult]] = {}
         pkg_count = 0

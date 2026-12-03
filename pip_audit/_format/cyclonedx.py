@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import enum
 import logging
-from typing import cast
+from typing import Any, cast
 
 from cyclonedx import output
 from cyclonedx.model.bom import Bom
@@ -86,6 +86,7 @@ class CycloneDxFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        checks: list[Any] | None = None,
     ) -> str:
         """
         Returns a CycloneDX formatted string for a given mapping of dependencies to vulnerability

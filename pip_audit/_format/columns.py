@@ -77,6 +77,7 @@ class ColumnsFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        checks: list[Any] | None = None,
     ) -> str:
         """
         Returns a column formatted string for a given mapping of dependencies to vulnerability

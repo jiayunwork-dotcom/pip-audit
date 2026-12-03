@@ -143,6 +143,7 @@ usage: pip-audit [-h] [-V] [-l] [-r REQUIREMENT] [--locked] [--public-only]
                  [--require-hashes] [--index-url INDEX_URL]
                  [--extra-index-url URL] [--skip-editable] [--no-deps]
                  [-o FILE] [--ignore-vuln ID] [--disable-pip]
+                 [--require-complete-osv] [--osv-jobs N]
                  [project_path]
 
 audit the Python environment for dependencies with known vulnerabilities
@@ -232,6 +233,20 @@ options:
   --disable-pip         don't use `pip` for dependency resolution; this can
                         only be used with hashed requirements files or if the
                         `--no-deps` flag has been provided (default: False)
+  --require-complete-osv
+                        require complete OSV responses instead of silently
+                        skipping advisories that pip-audit cannot interpret;
+                        can only be used with `-r REQUIREMENT`, `--disable-
+                        pip`, `--no-deps`, `-s osv`, and `-f json`. Any
+                        unreadable advisory (an unsupported schema major
+                        version or a missing `affected` list) makes the audit
+                        incomplete: readable vulnerabilities are still
+                        reported, but the run exits 2 without applying fixes
+                        (default: False)
+  --osv-jobs N          maximum number of OSV requests allowed to be in flight
+                        at once during a `--require-complete-osv` audit; must
+                        be a positive integer (default: 1). This flag can only
+                        be used with `--require-complete-osv`
 ```
 <!-- @end-pip-audit-help@ -->
 
@@ -257,10 +272,61 @@ The current codes are:
 
 * `0`: No known vulnerabilities were detected.
 * `1`: One or more known vulnerabilities were found.
+* `2`: A usage error occurred, or a `--require-complete-osv` audit was
+  incomplete (see [Requiring complete OSV results](#requiring-complete-osv-results)).
 
 `pip-audit`'s exit code cannot be suppressed.
 See [Suppressing exit codes from `pip-audit`](#suppressing-exit-codes-from-pip-audit)
 for supported alternatives.
+
+### Requiring complete OSV results
+
+By default, when `pip-audit` queries OSV and encounters an advisory it cannot
+fully interpret — an advisory using an unsupported schema major version, or
+one that omits its `affected` list — it skips that advisory and may therefore
+report an upgrade target as safe without having observed every relevant
+advisory. The `--require-complete-osv` flag turns these cases into explicit
+failures instead of silent skips.
+
+The flag is intentionally narrow: it can only be combined with one or more
+requirements files, the OSV service, and the JSON format, with dependency
+resolution disabled:
+
+```console
+$ pip-audit -r requirements.txt --disable-pip -s osv --no-deps \
+    -f json --require-complete-osv
+```
+
+`-r`/`--requirement` may be repeated and `--fix` may be added. In this mode
+only, `--osv-jobs N` bounds how many OSV requests are allowed to be in flight
+at once; `N` must be a positive integer and defaults to `1`. Any invalid flag
+combination or invalid `N` causes `pip-audit` to exit with code `2` before any
+OSV query is made.
+
+Within a single run, each canonical package name and equivalent version pair
+is queried at most once; initial scans and the per-version rechecks performed
+while fixing share the first response, including responses still in flight,
+while separate runs remain independent. The JSON output gains a `checks`
+array, ordered by the time each query was first issued, with one entry per
+initial scan or actual recheck:
+
+```json
+{
+  "checks": [
+    {"name": "some-package", "version": "1.0.0", "status": "complete"},
+    {"name": "some-package", "version": "1.1.0", "status": "incomplete"}
+  ]
+}
+```
+
+An empty response (`{}`) and an empty `vulns` list both mean the query
+completed with no findings, and withdrawn advisories continue to be ignored.
+When any response is incomplete, the vulnerabilities that *could* be read are
+still reported, but the run exits `2`: `fixes` is empty and every
+requirements file keeps its original bytes, even with `--fix`. When every
+response is complete, the ordinary vulnerability, fix, and exit-code rules
+apply. Without `--require-complete-osv`, behavior is unchanged and the
+`checks` array is omitted.
 
 ### Dry runs
 
@@ -287,6 +353,14 @@ Audit dependencies for a given requirements file:
 ```console
 $ pip-audit -r ./requirements.txt
 No known vulnerabilities found
+```
+
+Audit a pinned requirements file against OSV, failing on any unreadable
+advisory instead of silently skipping it:
+
+```console
+$ pip-audit -r ./requirements.txt --disable-pip -s osv --no-deps \
+    -f json --require-complete-osv --osv-jobs 4
 ```
 
 Audit dependencies for a requirements file, excluding system packages:

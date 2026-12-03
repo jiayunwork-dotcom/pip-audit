@@ -5,7 +5,7 @@ Functionality for formatting vulnerability results as a Markdown table.
 from __future__ import annotations
 
 from textwrap import dedent
-from typing import cast
+from typing import Any, cast
 
 from packaging.version import Version
 
@@ -50,6 +50,7 @@ class MarkdownFormat(VulnerabilityFormat):
         self,
         result: dict[service.Dependency, list[service.VulnerabilityResult]],
         fixes: list[fix.FixVersion],
+        checks: list[Any] | None = None,
     ) -> str:
         """
         Returns a Markdown formatted string representing a set of vulnerability results and applied

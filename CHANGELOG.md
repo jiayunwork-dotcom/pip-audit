@@ -18,7 +18,24 @@ All versions prior to 0.0.9 are untracked.
   emitted as JSON via the CLI (`pip-audit --locked --public-only -f json DIR`)
   or programmatically via `Auditor(service).audit_public(PyLockSource(paths))`.
 
+* `pip-audit` now supports a completeness-requiring OSV workflow, enabled with
+  `pip-audit -r FILE --disable-pip -s osv --no-deps -f json
+  --require-complete-osv` (`-r` is repeatable and `--fix` is allowed). In this
+  mode an advisory with an unsupported schema major version or a missing
+  `affected` list makes the query incomplete rather than being silently
+  skipped: readable vulnerabilities are still reported, a new JSON `checks`
+  array records every query and its status, and any incomplete run exits `2`
+  without applying fixes or modifying requirements files. The mode-only
+  `--osv-jobs N` flag (default `1`, positive integer) bounds the number of OSV
+  requests in flight; invalid flag combinations or values exit `2` before any
+  query is made.
+
 ### Fixed
+
+* The OSV service no longer risks treating an upgrade target as safe after
+  silently skipping an advisory it cannot interpret: with
+  `--require-complete-osv`, unsupported-schema and missing-`affected`
+  advisories are surfaced as incomplete results instead of silent skips.
 
 * Editable requirements skipped with `--skip-editable` no longer require a hash
   when auditing hashed requirements files

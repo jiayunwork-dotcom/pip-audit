@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -14,6 +15,7 @@ from packaging.version import InvalidVersion, Version
 
 from pip_audit._dependency_source import DependencySource, DependencySourceError
 from pip_audit._dependency_source.pylock import PyLockPackage, PyLockSource
+from pip_audit._fix import FixVersion, resolve_fix_versions_complete
 from pip_audit._format.json import JsonFormat
 from pip_audit._service import (
     Dependency,
@@ -21,6 +23,8 @@ from pip_audit._service import (
     VulnerabilityResult,
     VulnerabilityService,
 )
+from pip_audit._service.osv import OsvAuditRound, OsvCheck, OsvService
+from pip_audit._state import AuditState
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +146,24 @@ class AuditOptions:
     dry_run: bool = False
 
 
+@dataclass(frozen=True)
+class CompleteAuditResult:
+    """
+    The outcome of a completeness-requiring OSV audit.
+
+    `result` maps each audited dependency to the readable vulnerabilities in
+    source order (skipped dependencies carry an empty list). `checks` lists
+    every OSV query actually issued, in first-issued order. `fixes` holds the
+    resolved fix versions when fixing was requested. `complete` is `False`
+    when at least one query returned an incomplete response.
+    """
+
+    result: dict[Dependency, list[VulnerabilityResult]]
+    checks: list[OsvCheck]
+    fixes: list[FixVersion]
+    complete: bool
+
+
 class Auditor:
     """
     The core class of the `pip-audit` API.
@@ -186,6 +208,90 @@ class Auditor:
         else:
             for dep, vulns in self._service.query_all(specs):
                 yield dep, _unique_vulnerabilities(vulns)
+
+    def audit_complete(
+        self,
+        source: DependencySource,
+        *,
+        jobs: int,
+        fix: bool,
+        state: AuditState = AuditState(),
+    ) -> CompleteAuditResult:
+        """
+        Perform a completeness-requiring OSV audit.
+
+        Each package's initial scan is issued through a shared `OsvAuditRound`
+        that deduplicates queries by canonical name and equivalent version and
+        keeps at most `jobs` queries in flight. Once a package's initial scan
+        returns, its fix rechecks (when `fix` is `True`) proceed through the
+        same round without waiting on other packages' initial scans.
+
+        All queries complete before this method returns; nothing is written
+        back to the dependency source. Readable vulnerabilities are retained
+        even when one or more responses are incomplete.
+        """
+        if not isinstance(self._service, OsvService):
+            raise ValueError("complete OSV auditing requires the OSV vulnerability service")
+        if self._options.dry_run:
+            raise ValueError("complete OSV auditing does not support dry runs")
+
+        # Collect the full batch before contacting the service so that query
+        # deduplication sees every package and version up front.
+        specs = list(source.collect())
+
+        round = OsvAuditRound(self._service, jobs=jobs)
+
+        def audit_package(
+            spec: Dependency,
+        ) -> tuple[Dependency, list[VulnerabilityResult], list[FixVersion]]:
+            """Audit one package, resolving its fixes through the round."""
+            if spec.is_skipped():
+                return spec, [], []
+            assert isinstance(spec, ResolvedDependency)
+            query_result = round.request(spec)
+            vulns = _unique_vulnerabilities(query_result.vulns)
+            package_fixes: list[FixVersion] = []
+            if fix and vulns:
+                # Rechecks run on this package's own thread and go through the
+                # same round, so they reuse existing answers and only hold an
+                # OSV job slot while the request is in flight. An incomplete
+                # recheck stops this package's chain without blocking others.
+                package_fixes = list(
+                    resolve_fix_versions_complete(round, {spec: vulns}, state)
+                )
+            return spec, vulns, package_fixes
+
+        try:
+            # One thread per package keeps every package ready to issue its
+            # next query; the round's job limit bounds the actual number of
+            # OSV requests awaiting a response.
+            if specs:
+                with ThreadPoolExecutor(
+                    max_workers=len(specs), thread_name_prefix="osv-audit"
+                ) as executor:
+                    audited = list(executor.map(audit_package, specs))
+            else:
+                audited = []
+
+            result: dict[Dependency, list[VulnerabilityResult]] = {
+                dep: vulns for dep, vulns, _ in audited
+            }
+            fixes: list[FixVersion] = [
+                fix_version
+                for _, _, package_fixes in audited
+                for fix_version in package_fixes
+            ]
+            checks = round.checks()
+            complete = all(check.complete for check in checks)
+        finally:
+            round.close()
+
+        return CompleteAuditResult(
+            result=result,
+            checks=checks,
+            fixes=fixes,
+            complete=complete,
+        )
 
     def audit_public(self, source: PyLockSource) -> list[dict]:
         """

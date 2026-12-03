@@ -1,0 +1,20 @@
+{
+  "vulns": [
+    {
+      "id": "PYSEC-CLEAN-0",
+      "schema_version": "1.6.0",
+      "summary": "A fully readable advisory that does not affect this version",
+      "affected": [
+        {
+          "package": { "name": "clean-pkg", "ecosystem": "PyPI" },
+          "ranges": [
+            {
+              "type": "ECOSYSTEM",
+              "events": [{ "introduced": "2.0.0" }, { "fixed": "2.0.5" }]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

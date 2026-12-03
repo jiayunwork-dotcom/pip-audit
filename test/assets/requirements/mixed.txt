@@ -1,0 +1,5 @@
+clean-pkg==1.0.0
+vuln-pkg==1.0.0
+schema-pkg==1.0.0
+affected-pkg==1.0.0
+withdrawn-pkg==1.0.0

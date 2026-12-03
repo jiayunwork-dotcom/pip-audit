@@ -262,3 +262,24 @@ def test_json_skipped_fix(vuln_data, skipped_fix_data):
         ],
     }
     assert json_format.format(vuln_data, skipped_fix_data) == json.dumps(expected_json)
+
+
+def test_json_checks(vuln_data):
+    from pip_audit._service.osv import OsvCheck
+
+    json_format = format.JsonFormat(True, True)
+    checks = [
+        OsvCheck(name="foo", version="1.0", complete=True),
+        OsvCheck(name="bar", version="0.1", complete=False),
+    ]
+    payload = json.loads(json_format.format(vuln_data, [], checks))
+    assert payload["checks"] == [
+        {"name": "foo", "version": "1.0", "status": "complete"},
+        {"name": "bar", "version": "0.1", "status": "incomplete"},
+    ]
+
+
+def test_json_without_checks_omits_key(vuln_data):
+    json_format = format.JsonFormat(True, True)
+    payload = json.loads(json_format.format(vuln_data, []))
+    assert "checks" not in payload
