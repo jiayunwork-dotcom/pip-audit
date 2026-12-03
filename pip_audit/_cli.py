@@ -15,6 +15,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO, NoReturn, cast
 
+from packaging.version import Version
+
 from pip_audit import __version__
 from pip_audit._audit import AuditOptions, Auditor
 from pip_audit._dependency_source import (
@@ -26,6 +28,15 @@ from pip_audit._dependency_source import (
 )
 from pip_audit._dependency_source.pylock import PyLockSource
 from pip_audit._fix import ResolvedFixVersion, SkippedFixVersion, resolve_fix_versions
+from pip_audit._fix_plan import (
+    FixPlanError,
+    SnapshotDependencySource,
+    apply_fix_plan,
+    build_fix_plan,
+    snapshot_dependencies,
+    snapshot_requirements,
+    write_fix_plan,
+)
 from pip_audit._format import (
     ColumnsFormat,
     CycloneDxFormat,
@@ -401,6 +412,23 @@ def _parser() -> argparse.ArgumentParser:  # pragma: no cover
         "this can only be used with hashed requirements files or if the `--no-deps` flag has been "
         "provided",
     )
+    parser.add_argument(
+        "--write-fix-plan",
+        type=Path,
+        metavar="PLAN",
+        default=None,
+        help="with `--fix`: write a fix plan to `PLAN` instead of applying fixes to the "
+        "requirement files; requires `--disable-pip` and `--no-deps`",
+    )
+    parser.add_argument(
+        "--apply-fix-plan",
+        type=Path,
+        metavar="PLAN",
+        default=None,
+        help="apply the fix plan in `PLAN` to the requirement files given with `--requirement`, "
+        "without auditing; files are only written if they are unchanged since the plan was "
+        "generated",
+    )
     return parser
 
 
@@ -448,12 +476,144 @@ def _dep_source_from_project_path(
     _fatal(f"couldn't find a supported project file in {project_path}")
 
 
+def _apply_fix_plan_mode(parser: argparse.ArgumentParser, args: argparse.Namespace) -> NoReturn:
+    """
+    The `--apply-fix-plan` workflow: write a previously generated fix plan back to the
+    requirement files, without contacting the vulnerability service.
+    """
+    if args.fix:
+        parser.error("The --apply-fix-plan flag cannot be used with --fix")
+    if args.dry_run:
+        parser.error("The --apply-fix-plan flag cannot be used with --dry-run")
+    if args.public_only:
+        parser.error("The --apply-fix-plan flag cannot be used with --public-only")
+    if args.locked:
+        parser.error("The --apply-fix-plan flag cannot be used with --locked")
+    if args.requirements is None:
+        parser.error("The --apply-fix-plan flag requires at least one --requirement (-r)")
+
+    try:
+        written, total = apply_fix_plan(args.apply_fix_plan, args.requirements)
+    except FixPlanError as e:
+        parser.error(str(e))
+
+    if written:
+        print(f"Applied fix plan: updated {written} of {total} files", file=sys.stderr)
+    else:
+        print(f"Fix plan already applied: all {total} files are up to date", file=sys.stderr)
+    sys.exit(0)
+
+
+def _write_fix_plan_mode(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, service: VulnerabilityService
+) -> NoReturn:
+    """
+    The `--fix --write-fix-plan` workflow: audit the requirement files and record the fixes
+    that `--fix` would apply as a JSON plan, leaving the requirement files untouched.
+    """
+    if not args.fix:
+        parser.error("The --write-fix-plan flag can only be used with --fix")
+    if not args.disable_pip:
+        parser.error("The --write-fix-plan flag requires --disable-pip")
+    if not args.no_deps:
+        parser.error("The --write-fix-plan flag requires --no-deps")
+    if args.dry_run:
+        parser.error("The --write-fix-plan flag cannot be used with --dry-run")
+    if args.public_only:
+        parser.error("The --write-fix-plan flag cannot be used with --public-only")
+    if args.locked:
+        parser.error("The --write-fix-plan flag cannot be used with --locked")
+    if args.requirements is None:
+        parser.error("The --write-fix-plan flag requires at least one --requirement (-r)")
+
+    # Snapshot the requirement files before the first service query; the audit, fix version
+    # resolution, and resulting plan all use this copy even if the files are edited while the
+    # service is being queried.
+    try:
+        snapshots = snapshot_requirements(args.requirements)
+    except FixPlanError as e:
+        parser.error(str(e))
+
+    plan_abspath = Path(os.path.abspath(args.write_fix_plan))
+    if any(snapshot.abspath == plan_abspath for snapshot in snapshots):
+        parser.error("The fix plan path must not be one of the requirement files")
+
+    source = SnapshotDependencySource(snapshot_dependencies(snapshots))
+    auditor = Auditor(service)
+
+    with ExitStack() as stack:
+        actors = []
+        if args.progress_spinner:
+            actors.append(AuditSpinner("Auditing requirements"))
+        state = stack.enter_context(AuditState(members=actors))
+
+        result: dict[Dependency, list[VulnerabilityResult]] = {}
+        vulns_to_ignore = set(args.ignore_vulns)
+        try:
+            for spec, vulns in auditor.audit(source):
+                if spec.is_skipped():
+                    continue
+                spec = cast(ResolvedDependency, spec)
+                if vulns_to_ignore:
+                    vulns = [v for v in vulns if not v.has_any_id(vulns_to_ignore)]
+                result[spec] = vulns
+        except VulnServiceConnectionError as e:
+            # The most common source of connection errors is corporate blocking,
+            # so we offer a bit of advice.
+            logger.error(str(e))
+            _fatal(
+                "Tip: your network may be blocking this service. "
+                "Try another service with `-s SERVICE`"
+            )
+
+        fixes: dict[str, Version] = {}
+        unfixable: list[SkippedFixVersion] = []
+        for fix in resolve_fix_versions(service, result, state):
+            if fix.is_skipped():
+                unfixable.append(cast(SkippedFixVersion, fix))
+            else:
+                resolved = cast(ResolvedFixVersion, fix)
+                fixes[resolved.dep.canonical_name] = resolved.version
+
+    if unfixable:
+        for skipped in unfixable:
+            logger.error(f"{skipped.dep.name}: {skipped.skip_reason}")
+        logger.error("unable to write a fix plan: some vulnerabilities have no available fix")
+        sys.exit(1)
+
+    plan = build_fix_plan(snapshots, fixes)
+    try:
+        write_fix_plan(args.write_fix_plan, plan)
+    except FixPlanError as e:
+        parser.error(str(e))
+
+    vuln_count = sum(len(vulns) for vulns in result.values())
+    pkg_count = sum(1 for vulns in result.values() if vulns)
+    if vuln_count > 0:
+        summary_msg = (
+            f"Found {vuln_count} known "
+            f"{'vulnerability' if vuln_count == 1 else 'vulnerabilities'} "
+            f"in {pkg_count} {'package' if pkg_count == 1 else 'packages'}"
+        )
+    else:
+        summary_msg = "No known vulnerabilities found"
+    print(f"{summary_msg}; fix plan written to {args.write_fix_plan}", file=sys.stderr)
+    sys.exit(0)
+
+
 def audit() -> None:  # pragma: no cover
     """
     The primary entrypoint for `pip-audit`.
     """
     parser = _parser()
     args = _parse_args(parser)
+
+    if args.apply_fix_plan is not None and args.write_fix_plan is not None:
+        parser.error("The --apply-fix-plan and --write-fix-plan flags cannot be used together")
+
+    # The `--apply-fix-plan` workflow never audits, so it never needs a service.
+    if args.apply_fix_plan is not None:
+        _apply_fix_plan_mode(parser, args)
 
     service: VulnerabilityService
     if args.vulnerability_service is VulnerabilityServiceChoice.Osv:
@@ -468,6 +628,10 @@ def audit() -> None:  # pragma: no cover
     output_desc = args.desc.to_bool(args.format)
     output_aliases = args.aliases.to_bool(args.format)
     formatter = args.format.to_format(output_desc, output_aliases)
+
+    # The `--write-fix-plan` workflow audits but records a plan instead of fixing.
+    if args.write_fix_plan is not None:
+        _write_fix_plan_mode(parser, args, service)
 
     # The public-only workflow has its own, narrower input and output model.
     if args.public_only:

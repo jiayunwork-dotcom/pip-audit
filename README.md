@@ -143,6 +143,7 @@ usage: pip-audit [-h] [-V] [-l] [-r REQUIREMENT] [--locked] [--public-only]
                  [--require-hashes] [--index-url INDEX_URL]
                  [--extra-index-url URL] [--skip-editable] [--no-deps]
                  [-o FILE] [--ignore-vuln ID] [--disable-pip]
+                 [--write-fix-plan PLAN] [--apply-fix-plan PLAN]
                  [project_path]
 
 audit the Python environment for dependencies with known vulnerabilities
@@ -232,6 +233,15 @@ options:
   --disable-pip         don't use `pip` for dependency resolution; this can
                         only be used with hashed requirements files or if the
                         `--no-deps` flag has been provided (default: False)
+  --write-fix-plan PLAN
+                        with `--fix`: write a fix plan to `PLAN` instead of
+                        applying fixes to the requirement files; requires
+                        `--disable-pip` and `--no-deps` (default: None)
+  --apply-fix-plan PLAN
+                        apply the fix plan in `PLAN` to the requirement files
+                        given with `--requirement`, without auditing; files
+                        are only written if they are unchanged since the plan
+                        was generated (default: None)
 ```
 <!-- @end-pip-audit-help@ -->
 
@@ -466,6 +476,41 @@ Name  Version ID             Fix Versions Applied Fix
 flask 0.5     PYSEC-2019-179 1.0          Successfully upgraded flask (0.5 => 1.0)
 flask 0.5     PYSEC-2018-66  0.12.3       Successfully upgraded flask (0.5 => 1.0)
 ```
+
+Generate a fix plan for review instead of upgrading in place, then apply the
+approved plan in a separate step:
+
+```console
+$ pip-audit --fix --write-fix-plan fix-plan.json --disable-pip --no-deps -r requirements.txt
+Found 1 known vulnerability in 1 package; fix plan written to fix-plan.json
+$ pip-audit --apply-fix-plan fix-plan.json -r requirements.txt
+Applied fix plan: updated 1 of 1 files
+```
+
+`--write-fix-plan` audits the requirement files given with `-r` (which may be
+repeated) and writes a JSON plan describing the exact new contents of every
+input file, leaving the inputs untouched. The requirement files must live
+under the current directory, must be regular UTF-8 files whose paths do not
+traverse symlinks, and may contain only `name==version` pins, blank lines,
+and comments (trailing comments are allowed). Package names are
+canonicalized, and every pin for the same package must agree on the version.
+The files are snapshotted before the first service query, so the audit, the
+fix version resolution, and the plan all reflect the same bytes even if the
+files are edited concurrently. Each plan entry carries the file's relative
+`path`, the `before_sha256` digest of its original bytes, and its planned
+`after` contents; unchanged files are listed too. Generating a plan exits `1`
+when a vulnerability has no available fix and `2` on any input error, and
+writes no plan in either case.
+
+`--apply-fix-plan` applies an approved plan from the same directory without
+contacting the vulnerability service. The `-r` file set must match the plan
+exactly. A file is written only when its current contents still match the
+digest recorded in the plan; if every file already has the planned contents
+the apply succeeds without writing anything. Both successful outcomes exit
+`0`; anything else exits `2` without writing the batch. Concurrent applies in
+the same directory are serialized, and an apply interrupted mid-batch is
+completed (or, if a file was modified in the meantime, reported while
+leaving the files untouched) by the next apply.
 
 ## Troubleshooting
 

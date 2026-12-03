@@ -10,6 +10,16 @@ All versions prior to 0.0.9 are untracked.
 
 ### Added
 
+* `pip-audit` now supports two-phase fixing via fix plans:
+  `pip-audit --fix --write-fix-plan PLAN --disable-pip --no-deps -r FILE ...`
+  audits strictly pinned requirement files and writes a JSON plan recording
+  each file's relative path, original SHA-256 digest, and planned contents
+  without modifying the inputs, and
+  `pip-audit --apply-fix-plan PLAN -r FILE ...` applies an approved plan from
+  the same directory without contacting the vulnerability service, writing
+  each file only when its contents still match the recorded digest. Applies
+  are serialized per directory and recover from interrupted batches
+
 * `pip-audit` now supports `--public-only` with `--locked`, which audits only
   public packages from `pylock.*.toml` lockfiles and keeps internal package
   names local. A record is public only when it has a resolvable version and
